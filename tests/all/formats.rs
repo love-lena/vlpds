@@ -528,6 +528,7 @@ fn signin_providers() -> Vec<u8> {
         signup: Signup::Off,
         signups_per_day: 25,
         trust_email: true,
+        invite_exempt: false,
         required_claims: [("hd".to_string(), "example.com".to_string())].into(),
         id_token_algs: vec!["RS256".into()],
         updated_at: Some(TIME.into()),
@@ -576,6 +577,17 @@ fn signin_providers() -> Vec<u8> {
         version: 3,
         updated_at: Some(TIME.into()),
     };
+    serde_json::to_vec_pretty(&doc).unwrap()
+}
+
+/// A provider with `inviteExempt`, added after level 2 was released
+/// (`control/signin_providers_invite_exempt.json`).
+fn signin_providers_invite_exempt() -> Vec<u8> {
+    use vlpds::federated::config::*;
+    let mut doc: Doc = serde_json::from_slice(&signin_providers()).unwrap();
+    doc.providers.truncate(1);
+    doc.providers[0].signup = Signup::Open;
+    doc.providers[0].invite_exempt = true;
     serde_json::to_vec_pretty(&doc).unwrap()
 }
 
@@ -685,6 +697,7 @@ fn written() -> Vec<(&'static str, Vec<u8>)> {
         ("private/passkeys.json", rows_json(vlpds::xrpc::private_rows::passkey_row_fixtures(DID))),
     ];
     v.push(("control/signin_providers.json", signin_providers()));
+    v.push(("control/signin_providers_invite_exempt.json", signin_providers_invite_exempt()));
     v.push(("private/federated.json", rows_json(vlpds::xrpc::private_rows::federated_row_fixtures(DID))));
     v.extend(frames());
     v
@@ -1233,7 +1246,7 @@ async fn check(level: u32, name: &str, b: &[u8]) {
                 "min_seg_format is the test level's field"
             );
         }
-        "control/signin_providers.json" => {
+        "control/signin_providers.json" | "control/signin_providers_invite_exempt.json" => {
             let d: vlpds::federated::config::Doc = serde_json::from_slice(b).unwrap();
             assert!(serde_json::to_vec_pretty(&d).unwrap() == b, "{name}: re-encode differs");
             for p in &d.providers {

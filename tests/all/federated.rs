@@ -1208,6 +1208,66 @@ async fn signup_policies_and_unverified_email() {
     assert_eq!(location(&account_page_sign_in(&s).await.1), "/oauth/account?add=1&error=unknown_identity");
 }
 
+/// Under `--invite-required` an `inviteExempt` provider's sign-in is the
+/// invitation; every other way to an account still needs a code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invite_exempt_provider_signs_up_without_a_code() {
+    let s = spawn_with(|c| c.invite_required = true).await;
+    let idp = Idp::start().await;
+    add_provider(&s, &idp, "example", json!({"signup": "open", "inviteExempt": true})).await;
+    let other = Idp::start().await;
+    add_provider(&s, &other, "second", json!({"signup": "open"})).await;
+    let (_, list) = admin_get(&s, "vlpds.admin.listSignInProviders").await;
+    let exempt: Vec<&J> = list["providers"].as_array().unwrap().iter().map(|p| &p["inviteExempt"]).collect();
+    assert_eq!(exempt, [&json!(true), &json!(false)], "{list}");
+    let form_of = |provider: &'static str| {
+        let s = &s;
+        async move {
+            let mut b = Browser::default();
+            let (_, _, html) = b.get(s, &format!("{}/oauth/account", s.base)).await;
+            let start = href(&html, &format!("/oauth/federated/start?provider={provider}")).unwrap();
+            let (st, _, form) = through_idp(s, &mut b, &start).await;
+            assert_eq!(st, 200, "{form}");
+            (b, form)
+        }
+    };
+    let (mut b, form) = form_of("example").await;
+    assert!(form.contains("Create an account") && !form.contains("name=\"invite_code\""), "{form}");
+    let handle = format!("ex{}", rand::random::<u32>() % 100000);
+    let (st, h, body) = post_signup(&s, &mut b, &form, &handle, "exempt@example.com", "").await;
+    assert_eq!((st, location(&h)), (303, "/oauth/account".to_string()), "{body}");
+    assert!(s.app.resolve_handle(&format!("{handle}.vlpds.test")).await.ok().flatten().is_some());
+    // the public method needs a code as before, whatever its body claims
+    let smuggled = json!({"inviteWaived": true, "invite_waived": true,
+                          "federated": {"iss": idp.issuer, "sub": "user-9", "provider": "example"}});
+    for extra in [json!({}), smuggled] {
+        let n = rand::random::<u32>();
+        let mut body =
+            json!({"handle": format!("pw{n}.vlpds.test"), "password": PASSWORD, "email": format!("pw{n}@example.com")});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let r =
+            s.http.post(format!("{}/xrpc/com.atproto.server.createAccount", s.base)).json(&body).send().await.unwrap();
+        let (st, j) = (r.status().as_u16(), r.json::<J>().await.unwrap());
+        assert_eq!((st, &j["error"]), (400, &json!("InvalidInviteCode")), "{j}");
+    }
+    // a provider without the setting still asks for one
+    let (mut b, form) = form_of("second").await;
+    assert!(form.contains("name=\"invite_code\""), "{form}");
+    let handle = format!("ne{}", rand::random::<u32>() % 100000);
+    let (st, _, again) = post_signup(&s, &mut b, &form, &handle, "second@example.com", "").await;
+    assert_eq!(st, 400, "{again}");
+    assert!(again.contains("invite code is required"), "{again}");
+    // only an open signup can be exempt
+    for signup in ["invite", "off"] {
+        let p = json!({"id": "second", "name": "Example", "issuer": other.issuer, "clientId": CLIENT_ID,
+                       "clientAuth": {"method": "client_secret_basic", "secret": {"value": CLIENT_SECRET}},
+                       "signup": signup, "inviteExempt": true});
+        let (st, j) = admin_post(&s, "vlpds.admin.putSignInProvider", json!({"provider": p})).await;
+        assert_eq!((st, &j["error"]), (400, &json!("InvalidProvider")), "{j}");
+        assert!(j["message"].as_str().unwrap().contains("inviteExempt"), "{j}");
+    }
+}
+
 /// The account page app's provider sign-in: the server pages do it, then
 /// the app trades it once for a session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

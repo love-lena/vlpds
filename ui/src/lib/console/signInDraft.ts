@@ -23,6 +23,8 @@ export type ProviderView = {
   /** Accounts created through it per UTC day, cluster-wide; 0 is no cap. */
   signupsPerDay: number
   trustEmail: boolean
+  /** A sign-up through it needs no invite code, even when the server requires one. */
+  inviteExempt: boolean
   requiredClaims: Record<string, string>
   idTokenAlgs: string[]
   updatedAt: string
@@ -68,6 +70,7 @@ export type Draft = {
   signup: Signup
   signupsPerDay: string
   trustEmail: boolean
+  inviteExempt: boolean
   claims: { k: string; v: string }[]
   algs: string[]
 }
@@ -91,6 +94,7 @@ export const blankDraft = (): Draft => ({
   signup: 'off',
   signupsPerDay: '',
   trustEmail: false,
+  inviteExempt: false,
   claims: [],
   algs: [],
 })
@@ -118,6 +122,7 @@ export function draftOf(p: ProviderView): Draft {
     signup: p.signup,
     signupsPerDay: String(p.signupsPerDay),
     trustEmail: p.trustEmail,
+    inviteExempt: p.inviteExempt,
     claims: Object.entries(p.requiredClaims).map(([k, v]) => ({ k, v })),
     algs: [...p.idTokenAlgs],
   }
@@ -229,6 +234,8 @@ export function buildPut(d: Draft, o: PutOpts = {}) {
     responseMode: d.responseMode,
     signup: d.signup,
     trustEmail: d.trustEmail,
+    // the server refuses it with any other sign-up policy
+    inviteExempt: d.inviteExempt && d.signup === 'open',
     requiredClaims: Object.fromEntries(d.claims.map((c) => [c.k.trim(), c.v])),
     idTokenAlgs: d.algs,
   }

@@ -74,6 +74,7 @@ A provider is one object. These are its fields.
 | `signup` | `off`, `invite` or `open` | See [Signup and email](#signup-and-email) |
 | `signupsPerDay` | Accounts this provider may create per UTC day, cluster-wide. Default 100, 0 means no cap | On top of create-account's per-IP limit. Over it the signup form says "No more accounts can be created with {name} today" (429) |
 | `trustEmail` | Use the provider's `email_verified` | Prefills and confirms the email at signup. Never finds or links an account |
+| `inviteExempt` | A signup through this provider needs no invite code, even with `--invite-required`. Default `false` | Only with `signup: open`. See [Signup and email](#signup-and-email) |
 | `requiredClaims` | Exact-match claim filter | `{"hd": "example.com"}` admits one Google Workspace domain |
 | `idTokenAlgs` | The `alg` allowlist | Default `RS256`, `PS256`, `ES256`, `EdDSA`. `none` and HMAC are never accepted |
 
@@ -291,16 +292,24 @@ Before trusting one:
 |---|---|
 | `off` | The provider signs in accounts that already linked it, and nothing else. The default |
 | `invite` | A new identity may create an account with an invite code |
-| `open` | A new identity may create an account freely. `--invite-required` still applies on top of either |
+| `open` | A new identity may create an account freely. `--invite-required` still applies on top of either, unless the provider is `inviteExempt` |
 
 With `invite` or `open`, an unknown identity gets a server-rendered signup form (handle, email prefilled,
-and an invite code when the policy is `invite`) that posts to `/oauth/federated/signup`. The account page
+and an invite code when one is needed) that posts to `/oauth/federated/signup`. The account page
 also shows "Sign in with …" buttons. Such an account has no password until an email reset sets one, and
 its identity can't be unlinked while it is the only way in. Until a reset sets a password, deleting the
 account, removing a passkey or reactivating a deactivated account needs an email reset first.
 
 Keep `signupsPerDay` low for an `open` provider that hands out throwaway accounts. Its cap is cluster-wide
 and counts only accounts created through that provider.
+
+**The provider as the invitation.** With `--invite-required`, an `open` provider's signup form still
+asks for an invite code. Set `inviteExempt: true` on the provider and it doesn't: whoever the provider
+signs in may create an account, so `requiredClaims` and the provider's own access rules decide who
+that is. Nothing else changes. Password sign-up (`com.atproto.server.createAccount` and the OAuth
+sign-up page) and every other provider still need a code. It is refused with `signup` `invite` or
+`off`. Set it once every node runs a build that has it
+([Upgrades](upgrades.md#compatibility-contract)).
 
 **Email is always required**, since moderation and recovery run on it. At signup the form asks
 for it. With `trustEmail: true` and the provider's `email_verified` set, the address is prefilled and

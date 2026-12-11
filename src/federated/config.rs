@@ -69,6 +69,10 @@ pub struct Provider {
     pub signups_per_day: u32,
     #[serde(default)]
     pub trust_email: bool,
+    /// A signup through it needs no invite code, even under
+    /// `--invite-required`: the provider's sign-in is the invitation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invite_exempt: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub required_claims: BTreeMap<String, String>,
     /// Empty: [`ALGS`].
@@ -226,6 +230,10 @@ pub fn invalid(p: &Provider, dev_mode: bool) -> Option<String> {
         })
     {
         return Some(format!("{id}: scopes must be at most {MAX_SCOPES} plain scope tokens"));
+    }
+    // `invite` always asks for a code and `off` has no signup: nothing to exempt
+    if p.invite_exempt && p.signup != Signup::Open {
+        return Some(format!("{id}: inviteExempt needs signup \"open\""));
     }
     if p.required_claims.len() > MAX_REQUIRED_CLAIMS {
         return Some(format!("{id}: at most {MAX_REQUIRED_CLAIMS} required claims"));
@@ -504,6 +512,7 @@ pub(crate) mod tests {
             signup: Signup::Off,
             signups_per_day: DEFAULT_SIGNUPS_PER_DAY,
             trust_email: false,
+            invite_exempt: false,
             required_claims: Default::default(),
             id_token_algs: vec![],
             updated_at: None,
@@ -531,6 +540,11 @@ pub(crate) mod tests {
         assert!(bad(&|p| p.id_token_algs = vec!["HS256".into()]));
         assert!(bad(&|p| p.id_token_algs = vec!["none".into()]));
         assert!(bad(&|p| p.client_auth.secret = None));
+        assert!(bad(&|p| p.invite_exempt = true), "signup is off");
+        assert!(!bad(&|p| {
+            p.signup = Signup::Open;
+            p.invite_exempt = true;
+        }));
         assert!(bad(&|p| {
             p.client_auth.method = AuthMethod::PrivateKeyJwt;
         }));

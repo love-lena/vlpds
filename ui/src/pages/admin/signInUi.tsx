@@ -269,6 +269,11 @@ function ProviderForm({ list, existing, close }: { list: ProviderList; existing?
           <label className="cx-form-row" style={{ gap: 8 }} title="Use the provider’s email_verified to confirm the email at sign-up. Never used to find or link an account">
             <Toggle on={d.trustEmail} label="Trust email" onChange={(trustEmail) => set({ trustEmail })} /> Trust email
           </label>
+          {d.signup === 'open' && (
+            <label className="cx-form-row" style={{ gap: 8 }} title="A sign-up through this provider needs no invite code, even when the server requires one. Password sign-up still needs a code">
+              <Toggle on={d.inviteExempt} label="Invite exempt" onChange={(inviteExempt) => set({ inviteExempt })} /> Invite exempt
+            </label>
+          )}
         </div>
 
         <div className="cxs-h">Admit only</div>
@@ -433,6 +438,7 @@ registerDetail('provider', {
                 ['Scopes', <span className="mono">{p.scopes.length ? p.scopes.join(' ') : 'openid email'}</span>],
                 ['Sign-ups per day', p.signup === 'off' ? <span className="muted">—</span> : p.signupsPerDay === 0 ? 'no cap' : String(p.signupsPerDay)],
                 ['Trust email', p.trustEmail ? 'yes' : 'no'],
+                ['Invite exempt', p.inviteExempt ? 'yes' : 'no'],
                 ['Updated by', p.updatedBy || '—'],
               ]}
             />

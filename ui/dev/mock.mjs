@@ -18,6 +18,7 @@ const view = (p) => ({
   signup: 'off',
   signupsPerDay: 100,
   trustEmail: false,
+  inviteExempt: false,
   requiredClaims: {},
   idTokenAlgs: [],
   updatedBy: 'alex',

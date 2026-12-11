@@ -129,6 +129,7 @@ fn provider_view(app: &App, p: &Provider) -> J {
         "signup": p.signup,
         "signupsPerDay": p.signups_per_day,
         "trustEmail": p.trust_email,
+        "inviteExempt": p.invite_exempt,
         "requiredClaims": p.required_claims,
         "idTokenAlgs": p.id_token_algs,
         "updatedAt": p.updated_at,
@@ -202,6 +203,8 @@ struct ProviderIn {
     signups_per_day: Option<u32>,
     #[serde(default)]
     trust_email: Option<bool>,
+    #[serde(default)]
+    invite_exempt: Option<bool>,
     #[serde(default)]
     required_claims: Option<BTreeMap<String, String>>,
     #[serde(default)]
@@ -306,6 +309,7 @@ async fn put_provider(
         signup: p.signup.unwrap_or_default(),
         signups_per_day: p.signups_per_day.unwrap_or(cfg::DEFAULT_SIGNUPS_PER_DAY),
         trust_email: p.trust_email.unwrap_or(false),
+        invite_exempt: p.invite_exempt.unwrap_or(false),
         required_claims: p.required_claims.unwrap_or_default(),
         id_token_algs: p.id_token_algs.unwrap_or_default(),
         updated_at: Some(vlatproto::events::now_rfc3339()),
@@ -983,7 +987,7 @@ async fn finish(
 pub const SIGNUP_TTL: i64 = 15 * 60;
 
 fn invite_needed(app: &App, p: &Provider) -> bool {
-    p.signup == cfg::Signup::Invite || app.config.invite_required
+    p.signup == cfg::Signup::Invite || (app.config.invite_required && !p.invite_exempt)
 }
 
 /// An identity no account uses, on a provider that allows signup: a
@@ -1151,6 +1155,7 @@ async fn signup_post(
             display: id.display.clone(),
         }),
         email_confirmed,
+        invite_waived: p.invite_exempt,
         ..Default::default()
     };
     let slot = match take_signup_slot(&app, &p).await {

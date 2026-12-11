@@ -1406,6 +1406,10 @@ pub(super) struct CreateAccountIn {
     /// `email_verified`).
     #[serde(skip)]
     pub email_confirmed: bool,
+    /// The provider's `inviteExempt`: its signup needs no invite code under
+    /// `--invite-required`. Honoured only with `federated`.
+    #[serde(skip)]
+    pub invite_waived: bool,
 }
 
 /// Account flag: the DID was migrated in, so its document is not ours to
@@ -1519,7 +1523,9 @@ async fn create_account_checked(
         )));
     }
     let invite = inp.invite_code.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
-    if app.config.invite_required && invite.is_none() && !operator {
+    // an exempt provider's signup is its own invitation; never the public method
+    let waived = inp.invite_waived && federated.is_some();
+    if app.config.invite_required && invite.is_none() && !operator && !waived {
         return Err(XrpcError::bad("InvalidInviteCode", "No invite code provided"));
     }
     // the request's spelling, echoed in "Email already taken" as the reference does

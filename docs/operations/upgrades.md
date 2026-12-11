@@ -168,6 +168,11 @@ that ships without a level is a bug, and this page lists each one with what to d
   console says the node's build doesn't support it. Old builds never rewrite the row, so the
   override comes back once the account's owner runs a newer build. Set overrides once every node
   runs one.
+- A sign-in provider's `inviteExempt` sits outside the levels. It is stored on the provider in
+  `config/signin-providers.json`, which builds from before it read without the field. A node on
+  such a build still asks that provider's signups for an invite code under `--invite-required`,
+  and when it saves or removes any provider it rewrites the object without the field. Set it once
+  every node runs a build that has it.
 
 The format inventory (every persisted and wire format, and how it's versioned) is in DESIGN.md under
 "Rolling upgrades and format versioning".

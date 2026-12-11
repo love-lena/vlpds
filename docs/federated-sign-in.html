@@ -299,6 +299,7 @@ pre { font-family: var(--mono); font-size: 12.5px; line-height: 1.5; background:
 <tr><td><code>responseMode</code></td><td><code>query</code> or <code>form_post</code></td><td>some providers require <code>form_post</code> when they return a name or email</td></tr>
 <tr><td><code>signup</code></td><td><code>off</code>, <code>invite</code> or <code>open</code></td><td>P1 ships sign-in and linking only, so P1 treats every value as <code>off</code></td></tr>
 <tr><td><code>trustEmail</code></td><td>use the provider's <code>email_verified</code></td><td>prefills and confirms the email at signup (P2). Never used to find or link an account</td></tr>
+<tr><td><code>inviteExempt</code></td><td>a signup through this provider needs no invite code, even with <code>--invite-required</code></td><td>only with <code>signup</code> <code>open</code>. Password sign-up still needs a code</td></tr>
 <tr><td><code>requiredClaims</code></td><td>exact-match claim filters</td><td>e.g. <code>{"hd": "example.com"}</code> to admit one hosted domain</td></tr>
 <tr><td><code>idTokenAlgs</code></td><td>the <code>alg</code> allowlist</td><td>default RS256, PS256, ES256, EdDSA. Never <code>none</code> or an HMAC</td></tr>
 </tbody></table></div>
@@ -587,7 +588,7 @@ pre { font-family: var(--mono); font-size: 12.5px; line-height: 1.5; background:
 <ul>
   <li>The internal create path takes no password; public <code>createAccount</code> still requires one. Such an account has an empty password hash, which every build's password check already refuses.</li>
   <li>Email is required. With <code>trustEmail</code> and <code>email_verified</code> the form is prefilled and the address is marked confirmed. The email policy (disposable domains) and uniqueness apply either way.</li>
-  <li>Invites follow the provider's policy (<code>invite</code> needs one, <code>open</code> doesn't) and <code>--invite-required</code> still applies on top.</li>
+  <li>Invites follow the provider's policy (<code>invite</code> needs one, <code>open</code> doesn't) and <code>--invite-required</code> still applies on top, unless the provider is <code>inviteExempt</code> (<code>open</code> only): then its sign-in is the invitation, and password sign-up still needs a code.</li>
   <li>The ambiguous-outcome check in account creation compares the password hash today, which an account without a password doesn't have. It compares the signing public key instead: a fresh key per request, already on the account, so the per-create nonce costs no new field.</li>
   <li>The account page app gets provider buttons too. The provider sign-in runs on the server pages (second factor included), and a one-time, device-bound handoff gives the app a session (<code>vlpds.server.createFederatedSession</code>), so tokens never ride in a URL. It's the full account-page session <code>createSession</code> gives this server's own page, so the OAuth-only switch doesn't apply to it, as it doesn't to the page's password sign-in.</li>
   <li>Each provider makes at most <code>signupsPerDay</code> accounts a UTC day (default 100, 0 for no cap), counted cluster-wide, on top of the per-IP <code>create-account</code> limit.</li>

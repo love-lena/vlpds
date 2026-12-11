@@ -15,6 +15,7 @@ const google: ProviderView = {
   signup: 'off',
   signupsPerDay: 100,
   trustEmail: true,
+  inviteExempt: false,
   requiredClaims: { hd: 'example.com' },
   idTokenAlgs: [],
   updatedAt: '2026-10-19T10:00:00Z',
@@ -147,4 +148,10 @@ test('sign-ups per day: blank is omitted, 0 is sent, junk is refused', () => {
   assert.ok(validate({ ...filled(), signupsPerDay: '-1' }, o).signupsPerDay)
   assert.ok(validate({ ...filled(), signupsPerDay: '1.5' }, o).signupsPerDay)
   assert.equal(draftOf(google).signupsPerDay, '100')
+})
+
+test('invite exempt survives an edit, and is only sent with open sign-up', () => {
+  const d = draftOf({ ...google, signup: 'open', inviteExempt: true })
+  assert.equal((buildPut(d) as any).provider.inviteExempt, true)
+  assert.equal((buildPut({ ...d, signup: 'invite' }) as any).provider.inviteExempt, false)
 })

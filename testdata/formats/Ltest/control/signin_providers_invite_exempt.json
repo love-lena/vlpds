@@ -1,0 +1,36 @@
+{
+  "providers": [
+    {
+      "id": "example",
+      "name": "Example",
+      "icon": "data:image/png;base64,iVBORw0KGgo",
+      "issuer": "https://accounts.example.com",
+      "clientId": "client-1",
+      "clientAuth": {
+        "method": "client_secret_basic",
+        "secret": {
+          "wrapped": "vw1.Labcdef0123456789.c2VjcmV0"
+        }
+      },
+      "scopes": [
+        "openid",
+        "email"
+      ],
+      "responseMode": "query",
+      "signup": "open",
+      "signupsPerDay": 25,
+      "trustEmail": true,
+      "inviteExempt": true,
+      "requiredClaims": {
+        "hd": "example.com"
+      },
+      "idTokenAlgs": [
+        "RS256"
+      ],
+      "updatedAt": "2026-10-01T00:00:00.000Z",
+      "updatedBy": "admin"
+    }
+  ],
+  "version": 3,
+  "updatedAt": "2026-10-01T00:00:00.000Z"
+}
