@@ -340,6 +340,62 @@ recycled corporate address, an unverified one, a tenant admin who set it). Match
 let whoever controls it at *any* provider take the account. So the only link is one made by the
 signed-in owner, and the email stored with an identity is just a label.
 
+## Signing a machine in with the provider's token
+
+A machine with no browser can't walk the sign-in flow. Where its owner has already signed in to
+something else with the same provider (a development box started from a portal, say), that
+something holds an access token of the owner's, and the machine can trade it here for an **app
+password**:
+
+```
+POST /xrpc/vlpds.server.createProviderAppPassword
+{"provider": "okta", "token": "<the owner's access token>", "name": "box mybox"}
+
+{"did": "did:plc:…", "handle": "first-last.example.com", "name": "box mybox",
+ "password": "xxxx-xxxx-xxxx-xxxx", "accountCreated": false}
+```
+
+The machine then signs in with `com.atproto.server.createSession` like any client with an app
+password. The password is a normal one: full access without the privileged scope, listed on the
+account page under its name, and revoked there. Trading again under the same name replaces it.
+
+**Off unless named.** Start every node with `--token-app-password-provider <id>` (repeatable, or
+`VLPDS_TOKEN_APP_PASSWORD_PROVIDERS=a,b`) for each provider whose tokens may be traded. A
+provider that is not named, not configured or not enabled is refused, the same way as a bad token.
+
+**How the token is checked.** The server never reads the token itself. It asks the provider:
+
+1. Token introspection ([RFC 7662](https://www.rfc-editor.org/rfc/rfc7662)) at the provider's
+   `introspection_endpoint`, authenticating as this server's own client. The answer must say
+   `active: true` and name this server's `client_id`; an `iss`, a `token_type` and an `exp` are
+   checked where given. So only a token **issued to the same client** is taken: register the
+   portal and this server as one client at the provider, or the trade is refused.
+2. The provider's `userinfo_endpoint`, with the token, for `sub`, the email and the name.
+   `requiredClaims` apply to that answer.
+
+Both endpoints come from the provider's discovery document, and a provider that publishes
+neither can't be used this way. A provider that is down or slow gives `502 ProviderUnavailable`;
+everything else that fails gives one `401`.
+
+**Whose account.** The identity (`iss` and `sub`) finds its account exactly as a browser sign-in
+does, never by email. If no account has it yet, one is made only where a browser signup would
+need nothing typed: `signup: open`, no invite code owed (`inviteExempt`, or no
+`--invite-required`), and a confirmed address (`trustEmail` and the provider's
+`email_verified`). The handle is taken from the address (`first.last@` gives `first-last`), with
+`-2`, `-3` and so on when that is taken or reserved; send `"handle"` to choose one. Otherwise
+the answer is `403 NoAccount`, and the person signs up in a browser first. `signupsPerDay` and
+the account-creation rate limit count these accounts too.
+
+**What it does not do.** It gives nothing to an account that is deactivated or taken down, and
+it refuses (`401`) an account with a second sign-in step (TOTP, a passkey or email codes): an
+app password would skip that step, so the owner makes one on the account page instead. The
+trade is rate limited per address like a sign-in, and is written to the account's sign-in log
+as a provider sign-in.
+
+**Before turning it on**, weigh what it means: whoever holds a live access token of a person's
+for that client can write to that person's repo. Keep it to a provider and a client whose
+tokens only reach machines the person owns.
+
 ## Removing and rotating
 
 **Removing a provider** makes its identities **dormant**: no button, no sign-in, but they stay listed

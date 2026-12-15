@@ -2257,15 +2257,27 @@ async fn create_app_password(
     }
     let privileged = inp.privileged.unwrap_or(false);
     let scopes = app_password_scopes(inp.scopes.as_deref())?;
-    let e = ext(&app);
-    let _g = e.lock(&did).await;
-    if app.get_private(&did, &format!("apppass/{name}")).await?.is_some() {
+    Ok(Json(put_app_password(&app, &did, &name, privileged, scopes).await?))
+}
+
+/// A new app password under `name`, which must be free: what
+/// createAppPassword answers, the password included.
+pub(super) async fn put_app_password(
+    app: &App,
+    did: &str,
+    name: &str,
+    privileged: bool,
+    scopes: Option<String>,
+) -> XResult<J> {
+    let e = ext(app);
+    let _g = e.lock(did).await;
+    if app.get_private(did, &format!("apppass/{name}")).await?.is_some() {
         return Err(invalid_request("could not create app-specific password"));
     }
     let s = vlatproto::cid::base32_encode(&rand::random::<[u8; 10]>());
     let password = format!("{}-{}-{}-{}", &s[0..4], &s[4..8], &s[8..12], &s[12..16]);
     let created_at = vlatproto::events::now_rfc3339();
-    let h = app_password_hash(&did, &password);
+    let h = app_password_hash(did, &password);
     let mut meta = json!({"name": name, "createdAt": created_at, "privileged": privileged, "hash": h});
     let mut out = json!({"name": name, "password": password, "createdAt": created_at, "privileged": privileged});
     if let Some(s) = &scopes {
@@ -2273,11 +2285,11 @@ async fn create_app_password(
         out["scopes"] = json!(s);
     }
     let muts = vec![
-        pmut(&did, &format!("apppass/{name}"), Some(to_json_bytes(&meta))),
-        pmut(&did, &format!("apphash/{h}"), Some(name.as_bytes().to_vec())),
+        pmut(did, &format!("apppass/{name}"), Some(to_json_bytes(&meta))),
+        pmut(did, &format!("apphash/{h}"), Some(name.as_bytes().to_vec())),
     ];
-    app.put_private(&did, muts).await?;
-    Ok(Json(out))
+    app.put_private(did, muts).await?;
+    Ok(out)
 }
 
 async fn list_app_passwords(State(app): AppState, Auth(creds): Auth) -> XResult<Json<J>> {

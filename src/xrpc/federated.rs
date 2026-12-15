@@ -56,6 +56,7 @@ pub fn xrpc_routes() -> Router<Arc<App>> {
         .route("/xrpc/vlpds.server.listFederatedIdentities", get(list_identities))
         .route("/xrpc/vlpds.server.describeSignInProviders", get(describe_providers))
         .route("/xrpc/vlpds.server.createFederatedSession", post(create_federated_session))
+        .route("/xrpc/vlpds.server.createProviderAppPassword", post(create_provider_app_password))
 }
 
 /// The browser flow.
@@ -1306,6 +1307,217 @@ async fn create_federated_session(
     out["accessJwt"] = json!(access);
     out["refreshJwt"] = json!(refresh);
     Ok(Json(out).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProviderAppPasswordIn {
+    provider: String,
+    /// The provider's access token for the person.
+    token: String,
+    /// The app password's name on the account. One of that name is replaced.
+    name: String,
+    /// For a first sign-in: the handle's first label. Default: from the email.
+    #[serde(default)]
+    handle: Option<String>,
+}
+
+/// The first label of a new account's handle, from the address the provider
+/// vouched for: `first.last@` gives `first-last`. Three to 18 characters.
+fn handle_label(email: &str) -> String {
+    let local = email.split('@').next().unwrap_or("").split('+').next().unwrap_or("");
+    let mut out = String::new();
+    for c in local.chars().map(|c| c.to_ascii_lowercase()) {
+        match c.is_ascii_alphanumeric() {
+            true => out.push(c),
+            false if !out.is_empty() && !out.ends_with('-') => out.push('-'),
+            false => {}
+        }
+    }
+    let mut out: String = out.chars().take(18).collect();
+    while out.ends_with('-') {
+        out.pop();
+    }
+    match out.len() {
+        0..=2 => format!("user-{out}").trim_end_matches('-').to_string(),
+        _ => out,
+    }
+}
+
+/// `label`, or `label-2` and so on, within the 18 characters.
+fn handle_try(label: &str, attempt: u32) -> String {
+    if attempt == 0 {
+        return label.to_string();
+    }
+    let tail = format!("-{}", attempt + 1);
+    let head: String = label.chars().take(18 - tail.len()).collect();
+    format!("{}{tail}", head.trim_end_matches('-'))
+}
+
+const HANDLE_TRIES: u32 = 8;
+
+/// A client with no browser (a machine its owner signed in to elsewhere
+/// with the same provider) trades the provider's access token for an app
+/// password on the account that identity signs in to. Only for providers
+/// the operator names (`--token-app-password-provider`). The provider is
+/// asked whether the token is live and issued to this server's client,
+/// then who it is for. With no account yet and an open signup, one is
+/// made, with the handle from the address the provider vouched for.
+///
+/// An app password is what such a client is given by hand today, so the
+/// account's second factor is not asked for, as it isn't for any app
+/// password; an account that set one up is refused here and makes its app
+/// passwords on the account page.
+async fn create_provider_app_password(
+    State(app): AppState,
+    super::moderation::ClientIp(ip): super::moderation::ClientIp,
+    headers: HeaderMap,
+    Json(inp): Json<ProviderAppPasswordIn>,
+) -> XResult<Json<J>> {
+    use crate::ratelimit as rl;
+    rl::check_ip(&[&rl::OAUTH_SIGN_IN_IP], 1)?;
+    let count = |r: &str| crate::metrics::FEDERATED_SIGN_INS.with_label_values(&["token", r]).inc();
+    let refused = || XrpcError::auth("This sign-in is not offered here, or the token was refused");
+    let allowed = app.config.token_app_password_providers.contains(&inp.provider);
+    let Some(p) = app.federated.providers.get(&inp.provider).filter(|_| enabled(&app) && allowed) else {
+        count("refused");
+        return Err(refused());
+    };
+    let name = inp.name.trim().to_string();
+    if name.is_empty() || name.len() > 64 || name.chars().any(|c| c.is_control()) {
+        return Err(super::server::invalid_request("Invalid app password name"));
+    }
+    let provider_error = |what: &str, e: &crate::federated::oidc::OidcError| {
+        tracing::warn!(provider = %p.id, "{what}: {e}");
+        count("provider_error");
+        XrpcError {
+            status: StatusCode::BAD_GATEWAY,
+            error: "ProviderUnavailable".into(),
+            message: "The sign-in provider could not be asked".into(),
+        }
+    };
+    let d = app
+        .federated
+        .oidc
+        .discovery(&p, app.config.dev_mode)
+        .await
+        .map_err(|e| provider_error("sign-in provider unavailable", &e))?;
+    let id = match app.federated.oidc.token_identity(&app.secrets, &p, &d, inp.token.trim(), app.config.dev_mode).await
+    {
+        Ok(id) => id,
+        Err(e) if e.message.starts_with("HTTP 5") || e.message.contains("timed out") => {
+            return Err(provider_error("sign-in provider failed on a token", &e));
+        }
+        Err(e) => {
+            tracing::warn!(provider = %p.id, "access token refused: {e}");
+            count("refused");
+            return Err(refused());
+        }
+    };
+    let (acct, created) = match resolve(&app, &id).await? {
+        Some((acct, _)) => (acct, false),
+        None => {
+            count("unknown_identity");
+            (token_signup(&app, &p, &id, inp.handle.as_deref()).await?, true)
+        }
+    };
+    if acct.status.is_some() || super::server::is_takendown_account(&acct) {
+        count("refused");
+        return Err(XrpcError::auth("This account is not active"));
+    }
+    // asked of each factor's own switch: the sign-in check would mail a code
+    let second = super::passkeys::has_any(&app, &acct.did).await?
+        || crate::totp::enabled_for(&app, &acct).await?
+        || super::email2fa::enabled(&acct);
+    if second {
+        count("refused");
+        return Err(XrpcError::auth(
+            "This account has a second sign-in step, so make its app passwords on the account page",
+        ));
+    }
+    super::server::remove_app_password(&app, &acct.did, &name).await?;
+    let made = super::server::put_app_password(&app, &acct.did, &name, false, None).await?;
+    count("ok");
+    note_used(&app, &acct.did, &id.iss, &id.sub).await;
+    let ctx = super::signin::Ctx { ip, user_agent: super::signin::user_agent(&headers), device_id: None };
+    super::signin::record(&app, &acct, super::signin::Method::Federated(p.name.clone(), None), None, &ctx).await;
+    Ok(Json(json!({
+        "did": acct.did,
+        "handle": acct.handle,
+        "name": name,
+        "password": made["password"],
+        "accountCreated": created,
+    })))
+}
+
+/// The account for an identity no account uses, when the provider's signup
+/// is open to it without an invite code and the provider vouched for an
+/// address.
+async fn token_signup(
+    app: &App,
+    p: &Provider,
+    id: &crate::federated::oidc::Identity,
+    handle: Option<&str>,
+) -> XResult<Account> {
+    use crate::ratelimit as rl;
+    let none = |m: &str| XrpcError { status: StatusCode::FORBIDDEN, error: "NoAccount".into(), message: m.into() };
+    if p.signup != cfg::Signup::Open || invite_needed(app, p) {
+        return Err(none(
+            "No account uses this sign-in yet, and one can't be made this way. Sign in on the web first.",
+        ));
+    }
+    let Some(email) = id.email.clone().filter(|_| p.trust_email && id.email_verified) else {
+        return Err(none("No account uses this sign-in yet, and the provider gave no confirmed address to make one."));
+    };
+    rl::check_ip(&[&rl::GLOBAL_IP, &rl::CREATE_ACCOUNT], 1)?;
+    let label = match handle.map(|h| h.trim().trim_start_matches('@').to_ascii_lowercase()).filter(|h| !h.is_empty()) {
+        Some(h) => h,
+        None => handle_label(&email),
+    };
+    let slot = match take_signup_slot(app, p).await? {
+        Slot::Full => {
+            return Err(XrpcError {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                error: "RateLimitExceeded".into(),
+                message: format!("No more accounts can be created with {} today.", p.name),
+            });
+        }
+        slot => slot,
+    };
+    let mut last = None;
+    // an explicit handle is tried as given; a derived one steps past a taken or reserved name
+    let tries = if handle.is_some() { 1 } else { HANDLE_TRIES };
+    for attempt in 0..tries {
+        let inp = super::server::CreateAccountIn {
+            handle: format!("{}.{}", handle_try(&label, attempt), app.handle_domains.primary()),
+            email: Some(email.clone()),
+            password: None,
+            federated: Some(NewIdentity {
+                iss: id.iss.clone(),
+                sub: id.sub.clone(),
+                provider: p.id.clone(),
+                display: id.display.clone(),
+            }),
+            email_confirmed: true,
+            invite_waived: p.invite_exempt,
+            ..Default::default()
+        };
+        match super::server::create_account_inner(app, inp, None).await {
+            Ok(acct) => {
+                crate::metrics::FEDERATED_IDENTITIES.with_label_values(&["linked"]).inc();
+                return Ok(acct);
+            }
+            Err(e) if e.status == StatusCode::BAD_REQUEST && e.error.contains("Handle") => last = Some(e),
+            Err(e) => {
+                if !e.status.is_server_error() {
+                    give_back_signup_slot(app, &p.id, slot).await;
+                }
+                return Err(e);
+            }
+        }
+    }
+    give_back_signup_slot(app, &p.id, slot).await;
+    Err(last.unwrap_or_else(|| super::server::invalid_request("No handle could be made")))
 }
 
 /// The account the identity signs in to, and the credential epoch to sign
