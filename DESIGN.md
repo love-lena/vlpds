@@ -601,7 +601,9 @@ commit hot path.
   migrated old repo's images show in listBlobs/listMissingBlobs and the GC
   keeps them.
 - **Aborted multipart uploads.** Large uploads go through a multipart upload
-  to `blob-tmp/{did}/{random}`. A failed upload is aborted. A completed temp
+  to `blob-tmp/{did}/{random}`, or straight to the final key when the client
+  declared the body's SHA-256 (`Content-Digest`), which skips the copy. A
+  failed upload is aborted. A completed temp
   object left behind by a crash is deleted by the GC after 24 h. But the
   parts of an upload whose process died mid-way are invisible to LIST, and
   object_store can't list or configure them. So the bucket needs a lifecycle

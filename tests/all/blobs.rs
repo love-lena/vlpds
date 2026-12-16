@@ -86,6 +86,69 @@ async fn upload_get_list_and_gc() {
     assert_eq!(deleted, 0);
 }
 
+fn content_digest(body: &[u8]) -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    format!("sha-256=:{}:", base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(body)))
+}
+
+async fn upload_declaring(s: &TestServer, a: &TestAccount, body: Vec<u8>, digest: &str) -> Resp {
+    let rb = s
+        .xrpc
+        .http
+        .post(format!("{}/xrpc/com.atproto.repo.uploadBlob", s.xrpc.base))
+        .header("authorization", format!("Bearer {}", a.access))
+        .header("content-type", "application/octet-stream")
+        .header("content-digest", digest)
+        .body(body);
+    s.xrpc.send(rb).await
+}
+
+async fn objects_under(s: &TestServer, root: &str) -> usize {
+    let path = object_store::path::Path::from(format!("{}/{root}", s.app.store.prefix));
+    let l = object_store::ObjectStore::list(&*s.app.store.raw, Some(&path));
+    futures::StreamExt::count(l).await
+}
+
+/// A large upload that declares its SHA-256 goes straight to its final key:
+/// no temp object, no copy. One that declares another body's is refused and
+/// leaves nothing behind, and nothing it replaced is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_declared_hash_skips_the_temp_object_and_is_checked() {
+    let s = TestServer::spawn_with(|c| c.max_blob_size = 20 << 20).await;
+    let a = s.create_account("declared").await;
+    let big = bytes(12_000_000, 4);
+    let other = bytes(12_000_000, 5);
+
+    let r = upload_declaring(&s, &a, big.clone(), &content_digest(&big)).await.ok();
+    let cid = r["blob"]["ref"]["$link"].as_str().unwrap().to_string();
+    assert_eq!(r["blob"]["size"], 12_000_000);
+    assert_eq!(objects_under(&s, "blob-tmp").await, 0, "nothing went through blob-tmp/");
+    let g = s.get_blob(&a.did, &cid).await;
+    assert_eq!(g.body.as_ref() as &[u8], big.as_slice());
+    assert_eq!(g.header("content-type").as_deref(), Some("application/octet-stream"));
+    // the same CID as an upload that declares nothing
+    let plain = s.upload_blob(&a, &big, "application/octet-stream").await;
+    assert_eq!(plain["ref"]["$link"], cid);
+
+    // a body that isn't the declared one, large and small: refused, and the
+    // blob already under the declared hash is still its own bytes
+    for wrong in [other.clone(), b"small".to_vec()] {
+        let r = upload_declaring(&s, &a, wrong, &content_digest(&big)).await;
+        r.err(400, "InvalidRequest");
+        assert!(r.text().contains("Content-Digest"), "{}", r.text());
+    }
+    assert_eq!(s.get_blob(&a.did, &cid).await.body.as_ref() as &[u8], big.as_slice());
+    assert_eq!(objects_under(&s, "blob").await, 1);
+    assert_eq!(objects_under(&s, "blob-tmp").await, 0);
+
+    // a small blob with its hash, a digest that isn't one, and an algorithm vlpds doesn't read
+    upload_declaring(&s, &a, b"small".to_vec(), &content_digest(b"small")).await.ok();
+    upload_declaring(&s, &a, b"small".to_vec(), "sha-256=:bm90IGEgaGFzaA==:").await.err(400, "InvalidRequest");
+    upload_declaring(&s, &a, other.clone(), "sha-512=:AAAA:").await.ok();
+    upload_declaring(&s, &a, other.clone(), &format!("sha-512=:AAAA:, {}", content_digest(&other))).await.ok();
+}
+
 /// Declared blob refs must match the stored blob (reference verifyBlob), so
 /// lexicon accept/maxSize can't be bypassed by lying about size or type.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
