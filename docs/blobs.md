@@ -50,7 +50,7 @@ the bytes in the bucket, and the bucket needs a lifecycle rule that vlpds can't 
 - title: Stream and hash
   body: "The limit is the account's own (`setBlobQuota` `maxBlobBytes`) or `--max-blob-mb`. A `Content-Length` over it gets a 413 before any byte is read, and a body without one is cut off as soon as it passes it. The body is hashed (SHA-256) as it arrives. Its first 64 bytes are checked for a known signature (PNG, JPEG, GIF, WebP, AVIF, HEIC, MP4, QuickTime, WebM, PDF), and a match overrides the client's `Content-Type`."
 - title: Store
-  body: "Under 8 MiB, the blob is buffered and written with one PUT to `blob/{did}/{cid}`. Anything larger goes up as a multipart upload in 8 MiB parts (4 in flight) to `blob-tmp/{did}/{random}`, since the CID isn't known until the end. Then it's copied to the final key and the temp object is deleted."
+  body: "Under 8 MiB, the blob is buffered and written with one PUT to `blob/{did}/{cid}`. Anything larger goes up as a multipart upload in 8 MiB parts (4 in flight) to `blob-tmp/{did}/{random}`, since the CID isn't known until the end. Then it's copied to the final key and the temp object is deleted. A client that knows the hash up front skips that copy ([Declaring the hash](#declaring-the-hash))."
 - title: Answer
   body: "A private row records that the account stores the blob (checkAccountStatus counts these as `importedBlobs`). The client gets back the blob ref with its CID, MIME type and size."
 ```
@@ -58,6 +58,23 @@ the bytes in the bucket, and the bucket needs a lifecycle rule that vlpds can't 
 An upload holds at most about 8 MiB in memory before it switches to multipart, and then a few parts
 in flight. A failed upload aborts its multipart upload and deletes the temp object. Uploading the
 same bytes again rewrites the same key, which restarts the GC grace period.
+
+### Declaring the hash
+
+The copy from `blob-tmp/` is the slow part of a large upload: S3 copies at about 50 MiB a second, so
+a 64 MiB blob waits over a second after its last byte arrived, and a 512 MiB one about eleven. A
+client that has the bytes in hand can say their SHA-256 in a `Content-Digest` header (RFC 9530):
+
+```
+Content-Digest: sha-256=:uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek=:
+```
+
+The blob's CID is that hash, so the multipart upload goes straight to `blob/{did}/{cid}` and
+completing it is all that's left. The object appears there only on completion, after the body has
+been hashed and found to match, so nothing is served under a hash it doesn't have. A body that
+doesn't match is refused (400 `InvalidRequest`) and its multipart upload aborted. The header changes
+nothing for a blob under 8 MiB, which is one PUT either way, beyond that check. Other algorithms in
+the header are ignored.
 
 Each IP may upload 1,000 blobs a day. An account that's moving in (and still deactivated) is exempt
 for blobs its imported repo references. That covers the daily budget and the global per-IP limit of

@@ -1,7 +1,8 @@
 //! Blob endpoints and the unreferenced-blob GC (DESIGN.md "6. Blobs").
 //! `{prefix}/blob/{did}/{cid}` holds the bytes, MIME type as its
 //! Content-Type attribute; large uploads go through a multipart upload to
-//! `blob-tmp/` since the CID is only known at the end.
+//! `blob-tmp/` since the CID is only known at the end, unless the client
+//! says it up front ([`declared_sha256`]).
 
 use super::sync::assert_available;
 use super::*;
@@ -75,6 +76,39 @@ fn too_large(max: u64) -> XrpcError {
     }
 }
 
+/// The body's SHA-256 as the client declares it: the `sha-256` member of a
+/// `Content-Digest` header (RFC 9530), `sha-256=:{base64}:`. A blob's CID is
+/// that hash, so a large upload that carries it is written straight to its
+/// final key and skips the copy from `blob-tmp/`, which on S3 takes about a
+/// second per 50 MiB. Other algorithms are ignored; a `sha-256` that isn't
+/// 32 bytes of base64 is refused.
+fn declared_sha256(headers: &HeaderMap) -> XResult<Option<[u8; 32]>> {
+    use base64::Engine;
+    for value in headers.get_all("content-digest") {
+        let value = value.to_str().map_err(|_| XrpcError::bad("InvalidRequest", "Content-Digest is not text"))?;
+        for member in value.split(',') {
+            let Some((alg, digest)) = member.trim().split_once('=') else { continue };
+            if !alg.trim().eq_ignore_ascii_case("sha-256") {
+                continue;
+            }
+            let digest = digest.trim();
+            let bytes = digest
+                .strip_prefix(':')
+                .and_then(|d| d.strip_suffix(':'))
+                .and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok())
+                .and_then(|d| <[u8; 32]>::try_from(d).ok());
+            return match bytes {
+                Some(b) => Ok(Some(b)),
+                None => Err(XrpcError::bad(
+                    "InvalidRequest",
+                    "Content-Digest: sha-256 must be :base64: of the body's 32-byte SHA-256",
+                )),
+            };
+        }
+    }
+    Ok(None)
+}
+
 fn blob_json(cid: &Cid, mime: &str, size: u64) -> J {
     json!({"blob": {"$type": "blob", "ref": {"$link": cid.to_string()}, "mimeType": mime, "size": size}})
 }
@@ -89,6 +123,7 @@ async fn upload_blob(State(app): AppState, Auth(creds): Auth, headers: HeaderMap
         .unwrap_or("application/octet-stream")
         .to_string();
     creds.need_blob(&mime)?;
+    let declared_cid = declared_sha256(&headers)?.map(|digest| Cid { codec: vlatproto::cid::CODEC_RAW, digest });
     // Deactivated accounts may upload (migration). Unlike the reference this
     // applies to user service JWTs too: one issued before a takedown would
     // otherwise still upload for up to an hour.
@@ -118,8 +153,17 @@ async fn upload_blob(State(app): AppState, Auth(creds): Auth, headers: HeaderMap
     let mut attrs = Attributes::new();
     attrs.insert(Attribute::ContentType, mime.clone().into());
 
-    let mut up =
-        Upload { app: &app, did: &did, attrs, mime, head: Vec::new(), buf: Vec::new(), buffered: 0, multipart: None };
+    let mut up = Upload {
+        app: &app,
+        did: &did,
+        attrs,
+        mime,
+        head: Vec::new(),
+        buf: Vec::new(),
+        buffered: 0,
+        declared: declared_cid,
+        multipart: None,
+    };
     let (cid, size) = match up.receive(body, max).await {
         Ok(v) => v,
         Err(e) => {
@@ -174,12 +218,25 @@ struct Upload<'a> {
     /// Held until we know whether a multipart upload is needed.
     buf: Vec<Bytes>,
     buffered: usize,
-    multipart: Option<(WriteMultipart, object_store::path::Path)>,
+    /// The CID the client says the body has ([`declared_sha256`]).
+    declared: Option<Cid>,
+    multipart: Option<Multipart>,
+}
+
+struct Multipart {
+    writer: WriteMultipart,
+    path: object_store::path::Path,
+    /// `path` is the blob's final key (the client declared its CID): the
+    /// object appears there only when the upload is completed, and an
+    /// earlier upload of the same blob may already be there.
+    direct: bool,
 }
 
 impl Upload<'_> {
-    /// Reads and hashes the body: held in memory, or in a multipart upload to
-    /// `blob-tmp/` once large. Nothing is under `blob/` until [`Self::commit`].
+    /// Reads and hashes the body: held in memory, or in a multipart upload
+    /// once large, to `blob-tmp/` or (CID declared) to the final key, left
+    /// incomplete. Nothing is under `blob/` until [`Self::commit`]. A body
+    /// that isn't what the client declared is refused.
     async fn receive(&mut self, body: Body, max: u64) -> XResult<(Cid, u64)> {
         let mut stream = body.into_data_stream();
         let mut hasher = Sha256::new();
@@ -196,9 +253,9 @@ impl Upload<'_> {
                 self.head.extend_from_slice(&chunk[..n]);
             }
             match &mut self.multipart {
-                Some((w, _)) => {
-                    w.wait_for_capacity(PART_CONCURRENCY).await.map_err(XrpcError::from_err)?;
-                    w.put(chunk);
+                Some(m) => {
+                    m.writer.wait_for_capacity(PART_CONCURRENCY).await.map_err(XrpcError::from_err)?;
+                    m.writer.put(chunk);
                 }
                 None => {
                     self.buffered += chunk.len();
@@ -210,14 +267,19 @@ impl Upload<'_> {
             }
         }
         let cid = Cid { codec: vlatproto::cid::CODEC_RAW, digest: hasher.finalize().into() };
+        if self.declared.is_some_and(|d| d != cid) {
+            return Err(XrpcError::bad("InvalidRequest", "the body's SHA-256 is not the one Content-Digest declares"));
+        }
         Ok((cid, size))
     }
 
     /// Drops a pending multipart upload (the in-memory body needs nothing).
     async fn abort(&mut self) {
-        if let Some((w, tmp)) = self.multipart.take() {
-            let _ = w.abort().await;
-            let _ = self.app.store.raw.delete(&tmp).await;
+        if let Some(m) = self.multipart.take() {
+            let _ = m.writer.abort().await;
+            if !m.direct {
+                let _ = self.app.store.raw.delete(&m.path).await;
+            }
         }
     }
 
@@ -232,8 +294,15 @@ impl Upload<'_> {
                 let opts = PutOptions { attributes: self.attrs.clone(), ..Default::default() };
                 store.put_opts(&dest, payload, opts).await.map_err(XrpcError::from_err)?;
             }
-            Some((w, tmp)) => {
-                if let Err(e) = w.finish().await {
+            // completing it puts the object at `dest`, and like the copy
+            // below restarts a re-uploaded blob's GC grace period
+            Some(m) if m.direct => {
+                debug_assert_eq!(m.path, dest);
+                m.writer.finish().await.map_err(XrpcError::from_err)?;
+            }
+            Some(m) => {
+                let tmp = m.path;
+                if let Err(e) = m.writer.finish().await {
                     let _ = store.delete(&tmp).await;
                     return Err(XrpcError::from_err(e));
                 }
@@ -257,20 +326,23 @@ impl Upload<'_> {
 
     async fn start_multipart(&mut self) -> XResult<()> {
         self.sniff();
-        let tmp = object_store::path::Path::from(format!(
-            "{}/blob-tmp/{}/{}",
-            self.app.store.prefix,
-            self.did,
-            hex::encode(rand::random::<[u8; 16]>())
-        ));
+        let path = match self.declared {
+            Some(cid) => blob_path(self.app, self.did, cid),
+            None => object_store::path::Path::from(format!(
+                "{}/blob-tmp/{}/{}",
+                self.app.store.prefix,
+                self.did,
+                hex::encode(rand::random::<[u8; 16]>())
+            )),
+        };
         let opts = PutMultipartOptions { attributes: self.attrs.clone(), ..Default::default() };
-        let upload = self.app.store.raw.put_multipart_opts(&tmp, opts).await.map_err(XrpcError::from_err)?;
-        let mut w = WriteMultipart::new_with_chunk_size(upload, PART_SIZE);
+        let upload = self.app.store.raw.put_multipart_opts(&path, opts).await.map_err(XrpcError::from_err)?;
+        let mut writer = WriteMultipart::new_with_chunk_size(upload, PART_SIZE);
         for b in self.buf.drain(..) {
-            w.put(b);
+            writer.put(b);
         }
         self.buffered = 0;
-        self.multipart = Some((w, tmp));
+        self.multipart = Some(Multipart { writer, path, direct: self.declared.is_some() });
         Ok(())
     }
 }
