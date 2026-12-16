@@ -771,6 +771,13 @@ struct Args {
     /// Repeat for more, or give a JSON array (as VLPDS_OAUTH_CLIENTS must).
     #[arg(long, env = "VLPDS_OAUTH_CLIENTS")]
     oauth_client: Vec<String>,
+    /// Sign-in tickets: an admin caller may mint a ticket for an account
+    /// (vlpds.admin.createSignInTicket, audited), and a machine exchanges
+    /// it once, within 5 minutes, for an OAuth session of that account at
+    /// the token-exchange grant. For accounts no sign-in provider vouches
+    /// for (a test's). Off: no ticket is minted or accepted.
+    #[arg(long, env = "VLPDS_SIGN_IN_TICKETS")]
+    sign_in_tickets: bool,
     /// With --invite-required: each account earns one invite code per this
     /// many milliseconds of account age (at most 5 unused at a time),
     /// created when it calls getAccountInviteCodes (falls back to the
@@ -1676,6 +1683,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty())
             .collect(),
+        sign_in_tickets: args.sign_in_tickets,
         registered_clients: std::sync::Arc::new(
             vlpds::oauth::registered::parse(&args.oauth_client, args.dev_mode).map_err(|e| anyhow::anyhow!(e))?,
         ),

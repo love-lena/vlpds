@@ -201,7 +201,7 @@ impl ClaimKind {
             } else {
                 ClaimKind::ResourceProof
             }
-        } else if key.starts_with("assert:") {
+        } else if key.starts_with("assert:") || key.starts_with("ticket:") {
             ClaimKind::Assertion
         } else if key.starts_with("jar:") {
             ClaimKind::RequestObject

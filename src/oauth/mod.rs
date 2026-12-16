@@ -47,6 +47,7 @@ pub mod registered;
 pub mod rollup;
 pub mod scopes;
 pub mod store;
+pub mod ticket;
 pub mod ui;
 pub mod util;
 

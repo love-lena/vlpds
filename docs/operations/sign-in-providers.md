@@ -397,6 +397,33 @@ for the older trade below, which this replaces: a `502` there is `503
 temporarily_unavailable` here, and every other refusal is `400 invalid_grant` with the reason
 in `error_description`.
 
+### A ticket, for an account no provider vouches for
+
+A test's accounts have no person and no provider identity, so there is no token to exchange. With
+`--sign-in-tickets` (`VLPDS_SIGN_IN_TICKETS`, off by default) an admin caller mints a ticket for an
+account and the machine exchanges it at the same grant:
+
+```
+POST /xrpc/vlpds.admin.createSignInTicket
+{"did": "did:plc:…", "reason": "proof run"}
+
+{"did": "did:plc:…", "ticket": "tkt-…", "expiresAt": 1797400000, "auditId": "…"}
+```
+
+```
+grant_type=urn:ietf:params:oauth:grant-type:token-exchange
+&client_id=https://pds.example.com/oauth/machine-client-metadata.json
+&subject_token=<the ticket>
+&subject_token_type=urn:vlpds:params:oauth:token-type:sign-in-ticket
+```
+
+The session is the machine client's, as above, tied to no provider identity. A ticket works once,
+within 5 minutes, for the account it was minted for. Minting needs a reason and writes an audit entry
+(`signin_ticket.create`), which never holds the ticket. Whoever exchanges a ticket is that account, with
+no password and no second factor asked, so leave the switch off wherever real people's accounts live:
+an operator there has `resetSecondFactors` and the password reset, which the account's owner is told
+about. With the switch off no ticket is minted, and one made with the server's secret is still refused.
+
 ### The older trade: an app password
 
 The same token can be traded for an **app password** instead, for a client that can't sign

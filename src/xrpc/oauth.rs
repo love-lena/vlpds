@@ -10,7 +10,7 @@ use crate::oauth::scopes::{is_atproto_did, is_atproto_oauth_scope};
 use crate::oauth::store::{self, AuthParams, Device, DeviceAccount, RequestData, Session};
 use crate::oauth::util::{self as ou, now_secs};
 use crate::oauth::{
-    lexicon, registered, rollup, ui, OAuthError, ACCESS_TOKEN_TTL, AUTHENTICATION_MAX_AGE,
+    lexicon, registered, rollup, ticket, ui, OAuthError, ACCESS_TOKEN_TTL, AUTHENTICATION_MAX_AGE,
     AUTHORIZATION_INACTIVITY_TIMEOUT, PAR_EXPIRES_IN,
 };
 use axum::http::request::Parts;
@@ -34,6 +34,7 @@ struct Keys {
     nonces: DpopNonces,
     csrf: [u8; 32],
     refresh: [u8; 32],
+    ticket: [u8; 32],
 }
 
 /// A production process has one secret, so the per-request lookup (every
@@ -49,6 +50,7 @@ fn derive_keys(secret: &str) -> Keys {
         nonces: DpopNonces::new(secret),
         csrf: ou::derive_secret(secret, "csrf"),
         refresh: ou::derive_secret(secret, "refresh-token"),
+        ticket: ou::derive_secret(secret, "sign-in-ticket"),
     }
 }
 
@@ -172,6 +174,9 @@ pub async fn route_key(app: &App, path: &str, query: Option<&str>, headers: &Hea
                 Some("refresh_token") => store::parse_refresh_token(p.get("refresh_token")?).map(|r| r.did),
                 // a service's client: the account it is tied to
                 Some(registered::SERVICE_GRANT) => service::routing(app, p.get("client_id")?).await,
+                // a sign-in ticket: the account it names (a provider's
+                // token names none until it is checked)
+                Some(client::TOKEN_EXCHANGE) => ticket::routing(p.get("subject_token")?),
                 _ => None,
             }
         }
@@ -266,7 +271,7 @@ async fn machine_metadata(State(app): AppState) -> Response {
 async fn authorization_server_metadata(State(app): AppState) -> Response {
     let iss = issuer(&app);
     let mut grant_types = vec!["authorization_code", "refresh_token"];
-    if !app.config.token_exchange_providers.is_empty() {
+    if !app.config.token_exchange_providers.is_empty() || app.config.sign_in_tickets {
         grant_types.push(client::TOKEN_EXCHANGE);
     }
     if registered::has_service(&app.config.registered_clients) {
@@ -2163,10 +2168,11 @@ async fn exchange_grant(
     let param = |k: &str| p.get(k).map(String::as_str).filter(|v| !v.is_empty());
     let need = |k: &str| param(k).ok_or_else(|| OAuthError::invalid_request(&format!("Missing \"{k}\"")));
     let token = need("subject_token")?;
-    if need("subject_token_type")? != ACCESS_TOKEN_TYPE {
-        return Err(OAuthError::invalid_request("Unsupported \"subject_token_type\""));
-    }
-    let provider = need("subject_issuer")?;
+    let by_ticket = match need("subject_token_type")? {
+        ACCESS_TOKEN_TYPE => false,
+        ticket::TOKEN_TYPE => true,
+        _ => return Err(OAuthError::invalid_request("Unsupported \"subject_token_type\"")),
+    };
     if param("requested_token_type").is_some_and(|t| t != ACCESS_TOKEN_TYPE) {
         return Err(OAuthError::invalid_request("Unsupported \"requested_token_type\""));
     }
@@ -2174,15 +2180,19 @@ async fn exchange_grant(
         return Err(OAuthError::invalid_request("\"actor_token\" is not supported"));
     }
     let scope = requested_scope(client, param("scope").unwrap_or(client::MACHINE_SCOPE), app.config.spaces)?;
-    let allowed = &app.config.token_exchange_providers;
-    let t = super::federated::token_account(app, allowed, provider, token, None).await.map_err(|e| match e.status {
-        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE => unavailable(&e.message),
-        StatusCode::TOO_MANY_REQUESTS => OAuthError::new(e.status, "slow_down", &e.message),
-        s if s.is_server_error() => OAuthError::server_error(&e.message),
-        _ => OAuthError::invalid_grant(&e.message),
-    })?;
-    let did = t.acct.did.clone();
-    let auth_cred = Some(crate::federated::auth_ref(&t.id.iss, &t.id.sub));
+    // who the token is for: a ticket names the account itself; a provider's
+    // token names an identity, which finds or makes one
+    let (did, epoch, signed_in) = if by_ticket {
+        let did = ticket_account(app, token).await?;
+        let epoch = crate::xrpc::auth_epoch(app, &did).await.map_err(|e| OAuthError::server_error(&e.message))?;
+        (did, epoch, None)
+    } else {
+        let provider = need("subject_issuer")?;
+        let allowed = &app.config.token_exchange_providers;
+        let t = super::federated::token_account(app, allowed, provider, token, None).await.map_err(exchange_error)?;
+        (t.acct.did.clone(), t.epoch.clone(), Some(t))
+    };
+    let auth_cred = signed_in.as_ref().map(|t| crate::federated::auth_ref(&t.id.iss, &t.id.sub));
     let token_scope = lexicon::build_token_scope_cached(app, &scope, &did, None)
         .await
         .map_err(|e| OAuthError::invalid_request(&e.to_string()))?;
@@ -2210,17 +2220,49 @@ async fn exchange_grant(
         ip,
     };
     // a password change or takedown since the token was checked voids it
-    let guard = store::SessionGuard::New { auth_epoch: t.epoch.clone() };
+    let guard = store::SessionGuard::New { auth_epoch: epoch };
     let mut out = issue_tokens(app, client, &mut s, guard).await?;
-    // as the code exchange: an unlink that missed this session is seen here
-    if !super::passkeys::credentials_live(app, &did, auth_cred.as_deref()).await? {
-        store::delete_session(app, &did, &s.id).await?;
-        return Err(OAuthError::invalid_grant("The sign-in identity was removed from the account"));
-    }
-    super::federated::token_signed_in(app, &t, from.addr, from.user_agent).await;
     out["issued_token_type"] = json!(ACCESS_TOKEN_TYPE);
-    out["account_created"] = json!(t.created);
+    out["account_created"] = json!(signed_in.as_ref().is_some_and(|t| t.created));
+    if let Some(t) = &signed_in {
+        // as the code exchange: an unlink that missed this session is seen here
+        if !super::passkeys::credentials_live(app, &did, auth_cred.as_deref()).await? {
+            store::delete_session(app, &did, &s.id).await?;
+            return Err(OAuthError::invalid_grant("The sign-in identity was removed from the account"));
+        }
+        super::federated::token_signed_in(app, t, from.addr, from.user_agent).await;
+    }
     Ok(out)
+}
+
+fn exchange_error(e: XrpcError) -> OAuthError {
+    match e.status {
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE => unavailable(&e.message),
+        StatusCode::TOO_MANY_REQUESTS => OAuthError::new(e.status, "slow_down", &e.message),
+        s if s.is_server_error() => OAuthError::server_error(&e.message),
+        _ => OAuthError::invalid_grant(&e.message),
+    }
+}
+
+/// The account of a sign-in ticket (`crate::oauth::ticket`), which is spent
+/// here. Every refusal reads the same, the switch being off included.
+async fn ticket_account(app: &App, token: &str) -> Result<String, OAuthError> {
+    use crate::ratelimit as rl;
+    rl::check_ip(&[&rl::OAUTH_SIGN_IN_IP], 1).map_err(exchange_error)?;
+    let refused = || OAuthError::invalid_grant("The ticket was refused");
+    let t = ticket::verify(&keys(app).ticket, token).filter(|_| app.config.sign_in_tickets).ok_or_else(refused)?;
+    require_owner(app, &t.did)?;
+    ensure_active_any(app, &t.did).await.map_err(|e| OAuthError::invalid_grant(&e.message))?;
+    let once = super::internal::claim_replay_anywhere(app, &t.did, &format!("ticket:{}", t.id), t.exp).await;
+    if !once.map_err(exchange_error)? {
+        return Err(refused());
+    }
+    Ok(t.did)
+}
+
+/// A ticket for `did` and when it stops working, for the admin method.
+pub(super) fn sign_in_ticket(app: &App, did: &str) -> (String, i64) {
+    ticket::mint(&keys(app).ticket, did)
 }
 
 /// A session revoked meanwhile is not brought back (`guard`).

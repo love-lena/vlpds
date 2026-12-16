@@ -65,6 +65,7 @@ async fn server(plc: &MockPlc) -> TestServer {
     TestServer::spawn_with(move |c| {
         use_plc(c, url, Arc::new(Keypair::generate()));
         c.plc.recovery_did_key = Some(Keypair::generate().did_key());
+        c.sign_in_tickets = true;
         c.cluster.as_mut().unwrap().node_id = NODE.into();
     })
     .await
@@ -342,6 +343,12 @@ async fn every_audited_admin_write_names_its_operator() {
                 // one entry before the reset, one after
                 let (_, e) = audited(&s, "second_factors.reset", 2, "admin", post(&s, nsid, body)).await;
                 assert_eq!(e[0]["detail"]["started"], e[1]["id"]);
+            }
+            "vlpds.admin.createSignInTicket" => {
+                let body = json!({"did": a.did, "reason": "a test's sign-in"});
+                let (out, e) = audited(&s, "signin_ticket.create", 1, "admin", post(&s, nsid, body)).await;
+                secrets.push(out["ticket"].as_str().unwrap().into());
+                assert_eq!((&e[0]["subject"], &e[0]["reason"]), (&account(&a.did), &json!("a test's sign-in")));
             }
             "vlpds.admin.revokeAppPassword" => {
                 let b = s.create_account("audapp").await;
