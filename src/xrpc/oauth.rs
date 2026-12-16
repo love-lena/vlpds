@@ -79,6 +79,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/.well-known/oauth-authorization-server", get(authorization_server_metadata).options(preflight))
         .route("/oauth/jwks", get(jwks).options(preflight))
         .route(client::FIRST_PARTY_PATH, get(first_party_metadata).options(preflight))
+        .route(client::MACHINE_PATH, get(machine_metadata).options(preflight))
         .route("/oauth/par", post(par).options(preflight))
         .route("/oauth/token", post(token).options(preflight))
         .route("/oauth/revoke", post(revoke).options(preflight))
@@ -242,15 +243,27 @@ async fn first_party_metadata(State(app): AppState) -> Response {
     r
 }
 
+/// The client of machines that exchange a sign-in provider's token.
+async fn machine_metadata(State(app): AppState) -> Response {
+    let mut r = Json(client::machine_metadata(&app.public_url)).into_response();
+    cors(r.headers_mut());
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=600"));
+    r
+}
+
 async fn authorization_server_metadata(State(app): AppState) -> Response {
     let iss = issuer(&app);
+    let mut grant_types = vec!["authorization_code", "refresh_token"];
+    if !app.config.token_exchange_providers.is_empty() {
+        grant_types.push(client::TOKEN_EXCHANGE);
+    }
     let mut r = Json(json!({
         "issuer": iss,
         "scopes_supported": ["atproto", "transition:email", "transition:generic", "transition:chat.bsky"],
         "subject_types_supported": ["public"],
         "response_types_supported": ["code"],
         "response_modes_supported": ["query", "fragment", "form_post"],
-        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "grant_types_supported": grant_types,
         "code_challenge_methods_supported": ["S256"],
         "ui_locales_supported": ["en-US"],
         "display_values_supported": ["page", "popup", "touch"],
@@ -396,6 +409,9 @@ async fn par_inner(app: &App, headers: &HeaderMap, body: &[u8]) -> Result<J, OAu
     let (client_auth, assertion) = client.authenticate(&creds, &issuer(app))?;
     if let Some(r) = &assertion {
         claim(app, r, OAuthError::invalid_client("client assertion replayed")).await?;
+    }
+    if client.is_machine() {
+        return Err(OAuthError::unauthorized_client("This client signs in by token exchange only"));
     }
     if p.contains_key("request_uri") {
         return Err(OAuthError::invalid_request("\"request_uri\" is not supported in pushed authorization requests"));
@@ -1961,13 +1977,19 @@ async fn token(
     headers: HeaderMap,
     body: AxBytes,
 ) -> Response {
-    match token_inner(&app, &headers, &body, ip.map(|i| i.to_string())).await {
+    match token_inner(&app, &headers, &body, ip).await {
         Ok(j) => as_json(&app, StatusCode::OK, j),
         Err(e) => as_error(&app, e),
     }
 }
 
-async fn token_inner(app: &Arc<App>, headers: &HeaderMap, body: &[u8], ip: Option<String>) -> Result<J, OAuthError> {
+async fn token_inner(
+    app: &Arc<App>,
+    headers: &HeaderMap,
+    body: &[u8],
+    addr: Option<std::net::IpAddr>,
+) -> Result<J, OAuthError> {
+    let ip = addr.map(|i| i.to_string());
     let p = parse_params(headers, body)?;
     let proof = check_as_dpop(app, headers, "/oauth/token").await?;
     let creds = ClientCredentials::from_params(&p)?;
@@ -1978,7 +2000,7 @@ async fn token_inner(app: &Arc<App>, headers: &HeaderMap, body: &[u8], ip: Optio
     }
     let grant_type = p.get("grant_type").map(String::as_str).unwrap_or("");
     if !client.grant_types.iter().any(|g| g == grant_type)
-        && matches!(grant_type, "authorization_code" | "refresh_token")
+        && matches!(grant_type, "authorization_code" | "refresh_token" | client::TOKEN_EXCHANGE)
     {
         return Err(OAuthError::unauthorized_client(&format!(
             "This client is not allowed to use the \"{grant_type}\" grant type"
@@ -1987,6 +2009,10 @@ async fn token_inner(app: &Arc<App>, headers: &HeaderMap, body: &[u8], ip: Optio
     match grant_type {
         "authorization_code" => code_grant(app, &client, client_auth, &p, &proof, ip).await,
         "refresh_token" => refresh_grant(app, &client, client_auth, &p, &proof, ip).await,
+        client::TOKEN_EXCHANGE => {
+            let from = Caller { addr, user_agent: super::signin::user_agent(headers) };
+            exchange_grant(app, &client, client_auth, &p, &proof, from).await
+        }
         "" => Err(OAuthError::invalid_request("Missing \"grant_type\"")),
         g => Err(OAuthError::unsupported_grant_type(&format!("Unsupported grant_type \"{g}\""))),
     }
@@ -2089,6 +2115,92 @@ async fn code_grant(
         store::delete_session(app, &did, &s.id).await?;
         return Err(fail("The passkey or sign-in identity that approved this code was removed"));
     }
+    Ok(out)
+}
+
+const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
+
+struct Caller<'a> {
+    addr: Option<std::net::IpAddr>,
+    user_agent: Option<&'a str>,
+}
+
+/// RFC 8693, for a machine with no browser whose owner signed in elsewhere
+/// with a sign-in provider this server uses: the provider's access token
+/// (`subject_token`, of the provider `subject_issuer` names) is exchanged
+/// for a session of the account that identity signs in to. Nobody sees a
+/// consent page, so only the built-in machine client may ask, and only for
+/// providers the operator named (`--token-exchange-provider`). The session
+/// is bound to the proof's key and ends when the identity is unlinked, like
+/// one the provider signed in through a browser.
+async fn exchange_grant(
+    app: &Arc<App>,
+    client: &Client,
+    client_auth: ClientAuth,
+    p: &HashMap<String, String>,
+    proof: &DpopProof,
+    from: Caller<'_>,
+) -> Result<J, OAuthError> {
+    let param = |k: &str| p.get(k).map(String::as_str).filter(|v| !v.is_empty());
+    let need = |k: &str| param(k).ok_or_else(|| OAuthError::invalid_request(&format!("Missing \"{k}\"")));
+    let token = need("subject_token")?;
+    if need("subject_token_type")? != ACCESS_TOKEN_TYPE {
+        return Err(OAuthError::invalid_request("Unsupported \"subject_token_type\""));
+    }
+    let provider = need("subject_issuer")?;
+    if param("requested_token_type").is_some_and(|t| t != ACCESS_TOKEN_TYPE) {
+        return Err(OAuthError::invalid_request("Unsupported \"requested_token_type\""));
+    }
+    if param("actor_token").is_some() {
+        return Err(OAuthError::invalid_request("\"actor_token\" is not supported"));
+    }
+    let scope = requested_scope(client, param("scope").unwrap_or(client::MACHINE_SCOPE), app.config.spaces)?;
+    let allowed = &app.config.token_exchange_providers;
+    let t = super::federated::token_account(app, allowed, provider, token, None).await.map_err(|e| match e.status {
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE => unavailable(&e.message),
+        StatusCode::TOO_MANY_REQUESTS => OAuthError::new(e.status, "slow_down", &e.message),
+        s if s.is_server_error() => OAuthError::server_error(&e.message),
+        _ => OAuthError::invalid_grant(&e.message),
+    })?;
+    let did = t.acct.did.clone();
+    let auth_cred = Some(crate::federated::auth_ref(&t.id.iss, &t.id.sub));
+    let token_scope = lexicon::build_token_scope_cached(app, &scope, &did, None)
+        .await
+        .map_err(|e| OAuthError::invalid_request(&e.to_string()))?;
+    let now = now_secs();
+    let ip = from.addr.map(|i| i.to_string());
+    let mut s = Session {
+        id: ou::random_id("ses-", 16),
+        did: did.clone(),
+        client_id: client.id.clone(),
+        client_auth,
+        dpop_jkt: proof.jkt.clone(),
+        scope,
+        token_scope,
+        created_at: now,
+        updated_at: now,
+        expires_at: 0,
+        token_id: String::new(),
+        refresh_gen: 0,
+        refresh_salt: ou::random_id("", 16),
+        device_id: None,
+        request_id: None,
+        auth_cred: auth_cred.clone(),
+        space_collections: None,
+        created_ip: ip.clone(),
+        ip,
+    };
+    // a password change or takedown since the token was checked voids it
+    let guard = store::SessionGuard::New { auth_epoch: t.epoch.clone() };
+    let mut out = issue_tokens(app, client, &mut s, guard).await?;
+    // as the code exchange: an unlink that missed this session is seen here
+    if !super::passkeys::credentials_live(app, &did, auth_cred.as_deref()).await? {
+        store::delete_session(app, &did, &s.id).await?;
+        return Err(OAuthError::invalid_grant("The sign-in identity was removed from the account"));
+    }
+    super::federated::token_signed_in(app, &t, from.addr, from.user_agent).await;
+    out["issued_token_type"] = json!(ACCESS_TOKEN_TYPE);
+    out["account_created"] = json!(t.created);
     Ok(out)
 }
 

@@ -1997,6 +1997,222 @@ async fn a_provider_token_is_traded_for_an_app_password() {
     assert_eq!((st, &j["error"]), (403, &json!("NoAccount")), "{j}");
 }
 
+const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
+
+fn machine_client(s: &Srv) -> String {
+    format!("{}/oauth/machine-client-metadata.json", s.base)
+}
+
+async fn exchange_token(s: &Srv, key: &DpopKey, provider: &str, token: &str) -> Resp {
+    let client = machine_client(s);
+    as_post(
+        s,
+        key,
+        "/oauth/token",
+        &[
+            ("grant_type", TOKEN_EXCHANGE),
+            ("client_id", &client),
+            ("subject_token", token),
+            ("subject_token_type", ACCESS_TOKEN_TYPE),
+            ("subject_issuer", provider),
+        ],
+    )
+    .await
+}
+
+async fn machine_refresh(s: &Srv, key: &DpopKey, refresh_token: &str) -> Resp {
+    let client = machine_client(s);
+    let pairs = [("grant_type", "refresh_token"), ("client_id", client.as_str()), ("refresh_token", refresh_token)];
+    as_post(s, key, "/oauth/token", &pairs).await
+}
+
+/// A machine with no browser exchanges the provider's access token for an
+/// OAuth session: DPoP-bound, refreshed with rotation, with what a
+/// full-access app password reaches, only for a provider the operator named
+/// and a live token issued to this server's client, never past a second
+/// factor, and ended when the identity is unlinked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_token_is_exchanged_for_an_oauth_session() {
+    let s = spawn_with(|c| c.token_exchange_providers = vec!["example".into(), "closed".into()]).await;
+    let idp = Idp::start().await;
+    add_provider(&s, &idp, "example", json!({"signup": "open", "trustEmail": true})).await;
+    let unnamed = Idp::start().await;
+    add_provider(&s, &unnamed, "unnamed", json!({"signup": "open", "trustEmail": true})).await;
+    let closed = Idp::start().await;
+    add_provider(&s, &closed, "closed", json!({"trustEmail": true})).await;
+
+    let md: J = s
+        .http
+        .get(format!("{}/.well-known/oauth-authorization-server", s.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(md["grant_types_supported"].as_array().unwrap().contains(&json!(TOKEN_EXCHANGE)), "{md}");
+    let client: J = s.http.get(machine_client(&s)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(client["client_id"], json!(machine_client(&s)), "{client}");
+
+    // an account that already uses the identity
+    let acct = create_account(&s, "fed").await;
+    let mut b = Browser::default();
+    link(&s, &mut b, &acct).await;
+    let token = idp.access_token(CLIENT_ID);
+    let key = DpopKey::new();
+    let r = exchange_token(&s, &key, "example", &token).await;
+    assert_eq!(
+        (r.status, &r.body["sub"], &r.body["account_created"]),
+        (200, &json!(acct.did), &json!(false)),
+        "{}",
+        r.body
+    );
+    assert_eq!(r.body["token_type"], json!("DPoP"), "{}", r.body);
+    assert_eq!(r.body["issued_token_type"], json!(ACCESS_TOKEN_TYPE), "{}", r.body);
+    assert_eq!(r.body["scope"], json!("atproto transition:generic"), "{}", r.body);
+    let access = r.body["access_token"].as_str().unwrap().to_string();
+    let first_refresh = r.body["refresh_token"].as_str().unwrap().to_string();
+
+    // the session does what the machine needs, and only with its key
+    let who = xrpc_dpop(&s, &key, &access, "GET", "com.atproto.server.getSession", None).await;
+    assert_eq!((who.status, &who.body["did"]), (200, &json!(acct.did)), "{}", who.body);
+    let rec = json!({"repo": acct.did, "collection": "org.example.note", "record": {"$type": "org.example.note", "text": "hi"}});
+    let made = xrpc_dpop(&s, &key, &access, "POST", "com.atproto.repo.createRecord", Some(rec)).await;
+    assert_eq!(made.status, 200, "{}", made.body);
+    let thief = DpopKey::new();
+    let stolen = xrpc_dpop(&s, &thief, &access, "GET", "com.atproto.server.getSession", None).await;
+    assert_eq!(stolen.status, 401, "{}", stolen.body);
+    assert_ne!(s.bearer(&access, "com.atproto.server.getSession", false, None).await.0, 200, "never a bearer token");
+
+    // refreshed with rotation; the old refresh token again ends the session
+    let r2 = machine_refresh(&s, &key, &first_refresh).await;
+    assert_eq!(r2.status, 200, "{}", r2.body);
+    let access2 = r2.body["access_token"].as_str().unwrap().to_string();
+    assert_eq!(xrpc_dpop(&s, &key, &access2, "GET", "com.atproto.server.getSession", None).await.status, 200);
+    assert_eq!(xrpc_dpop(&s, &key, &access, "GET", "com.atproto.server.getSession", None).await.status, 401);
+    assert_eq!(
+        machine_refresh(&s, &thief, r2.body["refresh_token"].as_str().unwrap()).await.status,
+        400,
+        "another key"
+    );
+    assert_eq!(machine_refresh(&s, &key, &first_refresh).await.status, 400, "a spent refresh token");
+    assert_eq!(xrpc_dpop(&s, &key, &access2, "GET", "com.atproto.server.getSession", None).await.status, 401);
+
+    // refused: a made-up token, another client's, one no longer live, a
+    // provider the operator didn't name, a provider that isn't there
+    let refused = |r: Resp| (r.status, r.body["error"].clone());
+    let no = (400, json!("invalid_grant"));
+    assert_eq!(refused(exchange_token(&s, &key, "example", "at-nobody-issued-this").await), no);
+    let theirs = idp.access_token("some-other-client");
+    assert_eq!(refused(exchange_token(&s, &key, "example", &theirs).await), no, "issued to another client");
+    let dead = idp.access_token(CLIENT_ID);
+    idp.state.lock().access.get_mut(&dead).unwrap().1 = false;
+    assert_eq!(refused(exchange_token(&s, &key, "example", &dead).await), no, "no longer live");
+    let elsewhere = unnamed.access_token(CLIENT_ID);
+    assert_eq!(refused(exchange_token(&s, &key, "unnamed", &elsewhere).await), no, "not named by the operator");
+    assert_eq!(refused(exchange_token(&s, &key, "nowhere", &token).await), no);
+
+    // only the built-in client, which can do nothing else
+    let loopback = loopback_client_id("atproto transition:generic", REDIRECT);
+    let r = as_post(
+        &s,
+        &key,
+        "/oauth/token",
+        &[
+            ("grant_type", TOKEN_EXCHANGE),
+            ("client_id", &loopback),
+            ("subject_token", &token),
+            ("subject_token_type", ACCESS_TOKEN_TYPE),
+            ("subject_issuer", "example"),
+        ],
+    )
+    .await;
+    assert_eq!((r.status, &r.body["error"]), (400, &json!("unauthorized_client")), "{}", r.body);
+    let machine = machine_client(&s);
+    let r = as_post(&s, &key, "/oauth/par", &[("client_id", machine.as_str()), ("response_type", "code")]).await;
+    assert_eq!((r.status, &r.body["error"]), (400, &json!("unauthorized_client")), "{}", r.body);
+    // a wider scope than the client's is refused
+    let r = as_post(
+        &s,
+        &key,
+        "/oauth/token",
+        &[
+            ("grant_type", TOKEN_EXCHANGE),
+            ("client_id", &machine),
+            ("subject_token", &token),
+            ("subject_token_type", ACCESS_TOKEN_TYPE),
+            ("subject_issuer", "example"),
+            ("scope", "atproto transition:chat.bsky"),
+        ],
+    )
+    .await;
+    assert_eq!((r.status, &r.body["error"]), (400, &json!("invalid_scope")), "{}", r.body);
+
+    // unlinking the identity ends the session it signed in
+    let key2 = DpopKey::new();
+    let r = exchange_token(&s, &key2, "example", &token).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let access = r.body["access_token"].as_str().unwrap().to_string();
+    let (_, _, html) = b.get(&s, &format!("{}/oauth/account", s.base)).await;
+    let fed_ref = hidden_field(&html, "ref").expect("a Remove form");
+    let (st, h, _) =
+        b.post(&s, "/oauth/account/unlink", &[("csrf", &csrf_of(&html)), ("did", &acct.did), ("ref", &fed_ref)]).await;
+    assert_eq!((st, location(&h)), (303, "/oauth/account?notice=unlinked".to_string()));
+    let gone = xrpc_dpop(&s, &key2, &access, "GET", "com.atproto.server.getSession", None).await;
+    assert_eq!(gone.status, 401, "{}", gone.body);
+    assert_eq!(machine_refresh(&s, &key2, r.body["refresh_token"].as_str().unwrap()).await.status, 400);
+
+    // a second factor is never skipped
+    link(&s, &mut Browser::default(), &acct).await;
+    assert_eq!(exchange_token(&s, &key, "example", &token).await.status, 200);
+    enable_totp(&s, &acct).await;
+    let r = exchange_token(&s, &key, "example", &token).await;
+    assert_eq!((r.status, &r.body["error"]), (400, &json!("invalid_grant")), "{}", r.body);
+    assert!(r.body["error_description"].as_str().unwrap().contains("second sign-in step"), "{}", r.body);
+
+    // nobody's identity yet: an account is made, its handle from the address
+    {
+        let mut st = idp.state.lock();
+        st.sub = "user-2".into();
+        st.email = Some("First.Last+tag@Example.com".into());
+    }
+    let r = exchange_token(&s, &key, "example", &token).await;
+    assert_eq!((r.status, &r.body["account_created"]), (200, &json!(true)), "{}", r.body);
+    let access = r.body["access_token"].as_str().unwrap().to_string();
+    let who = xrpc_dpop(&s, &key, &access, "GET", "com.atproto.server.getSession", None).await;
+    assert_eq!(who.body["handle"], json!("first-last.vlpds.test"), "{}", who.body);
+    let again = exchange_token(&s, &key, "example", &token).await;
+    assert_eq!(
+        (again.status, &again.body["sub"], &again.body["account_created"]),
+        (200, &who.body["did"], &json!(false))
+    );
+
+    // a provider with signup off makes no account
+    closed.state.lock().sub = "user-9".into();
+    let t = closed.access_token(CLIENT_ID);
+    assert_eq!(refused(exchange_token(&s, &key, "closed", &t).await), no);
+}
+
+/// The grant is not offered, or advertised, unless the operator names a provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_token_exchange_is_off_unless_a_provider_is_named() {
+    let Setup { s, idp, acct } = setup(json!({})).await;
+    link(&s, &mut Browser::default(), &acct).await;
+    let md: J = s
+        .http
+        .get(format!("{}/.well-known/oauth-authorization-server", s.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!md["grant_types_supported"].as_array().unwrap().contains(&json!(TOKEN_EXCHANGE)), "{md}");
+    let r = exchange_token(&s, &DpopKey::new(), "example", &idp.access_token(CLIENT_ID)).await;
+    assert_eq!((r.status, &r.body["error"]), (400, &json!("invalid_grant")), "{}", r.body);
+}
+
 /// Under `--invite-required` only an invite-exempt provider's token makes an account.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_provider_token_makes_an_account_only_where_no_invite_is_asked() {

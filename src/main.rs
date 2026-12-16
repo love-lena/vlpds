@@ -753,6 +753,15 @@ struct Args {
     /// gets an app password this way.
     #[arg(long, env = "VLPDS_TOKEN_APP_PASSWORD_PROVIDERS", value_delimiter = ',')]
     token_app_password_provider: Vec<String>,
+    /// A sign-in provider (by id) whose access token a machine with no
+    /// browser may exchange for an OAuth session of the account that
+    /// provider signs in to: the token-exchange grant (RFC 8693) at
+    /// /oauth/token, DPoP-bound and refreshable like any OAuth session. The
+    /// provider is asked whether the token is live and was issued to this
+    /// server's client. Repeat or comma-separate for more than one. Unset:
+    /// the grant is not offered.
+    #[arg(long, env = "VLPDS_TOKEN_EXCHANGE_PROVIDERS", value_delimiter = ',')]
+    token_exchange_provider: Vec<String>,
     /// With --invite-required: each account earns one invite code per this
     /// many milliseconds of account age (at most 5 unused at a time),
     /// created when it calls getAccountInviteCodes (falls back to the
@@ -1648,6 +1657,12 @@ async fn run(args: Args) -> anyhow::Result<()> {
         invite_required: args.invite_required,
         token_app_password_providers: args
             .token_app_password_provider
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect(),
+        token_exchange_providers: args
+            .token_exchange_provider
             .iter()
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty())

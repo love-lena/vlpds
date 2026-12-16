@@ -60,8 +60,23 @@ impl Client {
         self.auth_method != "none"
     }
 
+    /// The built-in client of machines that exchanged a sign-in provider's
+    /// token ([`machine_metadata`]): no other client may name that grant.
+    pub fn is_machine(&self) -> bool {
+        self.grant_types.iter().any(|g| g == TOKEN_EXCHANGE)
+    }
+
+    /// The machine client's sessions get the long lifetimes although it has
+    /// no key of its own: such a session stands where an app password, which
+    /// never ran out, stood before, and a machine whose session has ended
+    /// can't get its owner to a browser. It is still DPoP-bound, rotated and
+    /// revocable.
+    fn long_lived(&self) -> bool {
+        self.is_confidential() || self.is_machine()
+    }
+
     pub fn session_lifetime(&self) -> i64 {
-        if self.is_confidential() {
+        if self.long_lived() {
             SESSION_LIFETIME_EXTENDED
         } else {
             SESSION_LIFETIME
@@ -69,7 +84,7 @@ impl Client {
     }
 
     pub fn refresh_lifetime(&self) -> i64 {
-        if self.is_confidential() {
+        if self.long_lived() {
             REFRESH_LIFETIME_EXTENDED
         } else {
             REFRESH_LIFETIME
@@ -568,6 +583,53 @@ pub fn first_party_metadata(public_url: &str) -> J {
     })
 }
 
+/// RFC 8693.
+pub const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+/// The client of machines with no browser, which exchange a sign-in
+/// provider's access token for a session (`xrpc::oauth`, the token-exchange
+/// grant). Built here like the UI's own: a machine's client has no address
+/// to fetch metadata from.
+pub const MACHINE_PATH: &str = "/oauth/machine-client-metadata.json";
+/// What an app password with full access reaches, and no more.
+pub const MACHINE_SCOPE: &str = "atproto transition:generic";
+
+pub fn machine_id(public_url: &str) -> String {
+    format!("{}{MACHINE_PATH}", public_url.trim_end_matches('/'))
+}
+
+/// Not a document `validate_metadata` would take from anyone else: no
+/// redirect, no authorization code, and a grant no fetched client may name.
+pub fn machine_metadata(public_url: &str) -> J {
+    let origin = public_url.trim_end_matches('/');
+    let host = reqwest::Url::parse(origin).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+    json!({
+        "client_id": machine_id(public_url),
+        "client_name": format!("{host} (machines signed in for their owner)"),
+        "client_uri": origin,
+        "redirect_uris": [],
+        "scope": MACHINE_SCOPE,
+        "grant_types": [TOKEN_EXCHANGE, "refresh_token"],
+        "response_types": [],
+        "application_type": "native",
+        "token_endpoint_auth_method": "none",
+        "dpop_bound_access_tokens": true,
+    })
+}
+
+fn machine_client(public_url: &str) -> Client {
+    Client {
+        id: machine_id(public_url),
+        metadata: machine_metadata(public_url),
+        redirect_uris: Vec::new(),
+        scopes: MACHINE_SCOPE.split(' ').map(String::from).collect(),
+        grant_types: vec![TOKEN_EXCHANGE.into(), "refresh_token".into()],
+        response_types: Vec::new(),
+        auth_method: "none".into(),
+        jwks: Vec::new(),
+        loopback: false,
+    }
+}
+
 /// Starts the error `get_client` gives when a `jwks_uri` can't be fetched; the
 /// uri follows in quotes.
 pub const JWKS_FETCH_FAILED: &str = "Unable to obtain jwks from";
@@ -578,7 +640,9 @@ pub async fn get_client(client_id: &str, dev_mode: bool, public_url: &str) -> Re
     if let Some(c) = CLIENTS.get(client_id) {
         return Ok(c);
     }
-    let client = Arc::new(if client_id == first_party_id(public_url) {
+    let client = Arc::new(if client_id == machine_id(public_url) {
+        machine_client(public_url)
+    } else if client_id == first_party_id(public_url) {
         parse_client_id(client_id, dev_mode)?;
         validate_metadata(client_id, first_party_metadata(public_url), false, dev_mode)?
     } else {
