@@ -745,6 +745,14 @@ struct Args {
     /// Require an invite code for createAccount.
     #[arg(long, env = "VLPDS_INVITE_REQUIRED")]
     invite_required: bool,
+    /// A sign-in provider (its id) whose access token a client with no
+    /// browser may trade for an app password to the account that provider
+    /// signs in to (vlpds.server.createProviderAppPassword). The provider is
+    /// asked whether the token is live and was issued to this server's
+    /// client. Repeat or comma-separate for more than one. Unset: nobody
+    /// gets an app password this way.
+    #[arg(long, env = "VLPDS_TOKEN_APP_PASSWORD_PROVIDERS", value_delimiter = ',')]
+    token_app_password_provider: Vec<String>,
     /// With --invite-required: each account earns one invite code per this
     /// many milliseconds of account age (at most 5 unused at a time),
     /// created when it calls getAccountInviteCodes (falls back to the
@@ -1638,6 +1646,12 @@ async fn run(args: Args) -> anyhow::Result<()> {
         plc_url: args.plc_url.clone(),
         plc: plc_config(&args)?,
         invite_required: args.invite_required,
+        token_app_password_providers: args
+            .token_app_password_provider
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect(),
         invite_interval: flag_or_env(&args.invite_interval_ms, "PDS_INVITE_INTERVAL")
             .map(|v| v.parse::<u64>().map(Duration::from_millis))
             .transpose()

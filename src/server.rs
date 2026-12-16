@@ -114,6 +114,10 @@ pub struct Config {
     /// Default: registration off, which only dev mode accepts.
     pub plc: crate::plc::PlcConfig,
     pub invite_required: bool,
+    /// Sign-in providers (by id) whose access token is traded for an app
+    /// password (`vlpds.server.createProviderAppPassword`). Empty: the
+    /// method refuses everyone.
+    pub token_app_password_providers: Vec<String>,
     /// None: accounts never earn codes.
     pub invite_interval: Option<Duration>,
     /// 0: from account creation.
@@ -334,6 +338,7 @@ impl Default for Config {
             plc_url: crate::plc::DEFAULT_PLC_URL.into(),
             plc: Default::default(),
             invite_required: false,
+            token_app_password_providers: Vec::new(),
             invite_interval: None,
             invite_epoch_ms: 0,
             mod_service_did: None,

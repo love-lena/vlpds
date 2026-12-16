@@ -62,6 +62,9 @@ pub(crate) struct IdpState {
     /// Send the iss parameter on the authorization response.
     pub(crate) send_iss: Option<String>,
     codes: HashMap<String, Code>,
+    /// Access tokens out there: the client each was issued to, and whether
+    /// it is still live.
+    access: HashMap<String, (String, bool)>,
     /// Act as a Sign-In with Ethereum adapter: `/authorize` asks the wallet
     /// to sign an EIP-4361 message, `/siwe` checks it and issues the code.
     pub(crate) siwe: bool,
@@ -130,6 +133,7 @@ impl Idp {
             client_key: None,
             send_iss: None,
             codes: HashMap::new(),
+            access: HashMap::new(),
             siwe: false,
             siwe_requests: HashMap::new(),
         }));
@@ -147,6 +151,8 @@ impl Idp {
                 "authorization_endpoint": format!("{}/authorize", s.issuer),
                 "token_endpoint": format!("{}/token", s.issuer),
                 "jwks_uri": format!("{}/jwks", s.issuer),
+                "introspection_endpoint": format!("{}/introspect", s.issuer),
+                "userinfo_endpoint": format!("{}/userinfo", s.issuer),
                 "response_types_supported": ["code"],
             }))
         }
@@ -292,7 +298,47 @@ impl Idp {
             r.headers_mut().insert("location", redirect.parse().unwrap());
             r
         }
+        /// RFC 7662, for this test client only.
+        async fn introspect(
+            State(s): State<S>,
+            headers: axum::http::HeaderMap,
+            Form(f): Form<HashMap<String, String>>,
+        ) -> Response {
+            use base64::Engine;
+            let want = format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!("{CLIENT_ID}:{CLIENT_SECRET}"))
+            );
+            if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(want.as_str()) {
+                return axum::http::StatusCode::UNAUTHORIZED.into_response();
+            }
+            let st = s.st.lock();
+            match st.access.get(f.get("token").map(String::as_str).unwrap_or("")) {
+                Some((client, true)) => axum::Json(json!({
+                    "active": true, "client_id": client, "iss": s.issuer, "token_type": "Bearer",
+                    "exp": now() + 300, "sub": "not-the-id-token-sub",
+                }))
+                .into_response(),
+                _ => axum::Json(json!({"active": false})).into_response(),
+            }
+        }
+        async fn userinfo(State(s): State<S>, headers: axum::http::HeaderMap) -> Response {
+            let st = s.st.lock();
+            let token =
+                headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+            if !token.and_then(|t| st.access.get(t)).is_some_and(|(_, live)| *live) {
+                return axum::http::StatusCode::UNAUTHORIZED.into_response();
+            }
+            let mut claims = json!({"sub": st.sub});
+            if let Some(e) = &st.email {
+                claims["email"] = json!(e);
+                claims["email_verified"] = json!(true);
+            }
+            axum::Json(claims).into_response()
+        }
         let router = axum::Router::new()
+            .route("/introspect", axum::routing::post(introspect))
+            .route("/userinfo", axum::routing::get(userinfo))
             .route("/siwe", axum::routing::post(siwe))
             .route("/.well-known/openid-configuration", axum::routing::get(discovery))
             .route("/jwks", axum::routing::get(jwks))
@@ -301,6 +347,13 @@ impl Idp {
             .with_state(s);
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         Idp { issuer, state, jwks_hits }
+    }
+
+    /// A live access token issued to `client`, for whoever `sub` is when it is shown.
+    pub(crate) fn access_token(&self, client: &str) -> String {
+        let t = format!("at-{:016x}", rand::random::<u64>());
+        self.state.lock().access.insert(t.clone(), (client.to_string(), true));
+        t
     }
 
     pub(crate) fn tweak(&self, f: impl Fn(&mut J, &mut J) + Send + Sync + 'static) {
@@ -1837,4 +1890,128 @@ async fn the_step_up_keeps_its_return_through_the_second_factor() {
         .await;
     assert_eq!((st, location(&h)), (303, methods_return(&acct.did)), "{body}");
     let _ = idp;
+}
+
+async fn trade_token(s: &Srv, provider: &str, token: &str, name: &str) -> (u16, J) {
+    let r = s
+        .http
+        .post(format!("{}/xrpc/vlpds.server.createProviderAppPassword", s.base))
+        .json(&json!({"provider": provider, "token": token, "name": name}))
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or(J::Null))
+}
+
+async fn signs_in(s: &Srv, identifier: &str, password: &str) -> (u16, J) {
+    let r = s
+        .http
+        .post(format!("{}/xrpc/com.atproto.server.createSession", s.base))
+        .json(&json!({"identifier": identifier, "password": password}))
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or(J::Null))
+}
+
+/// A client with no browser trades the provider's access token for an app
+/// password: only for a provider the operator named, only a live token
+/// issued to this server's client, to the account the identity signs in to
+/// or a new one, and never past a second factor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_token_is_traded_for_an_app_password() {
+    let s = spawn_with(|c| c.token_app_password_providers = vec!["example".into(), "closed".into()]).await;
+    let idp = Idp::start().await;
+    add_provider(&s, &idp, "example", json!({"signup": "open", "trustEmail": true})).await;
+    let unnamed = Idp::start().await;
+    add_provider(&s, &unnamed, "unnamed", json!({"signup": "open", "trustEmail": true})).await;
+    let closed = Idp::start().await;
+    add_provider(&s, &closed, "closed", json!({"trustEmail": true})).await;
+
+    // an account that already uses the identity
+    let acct = create_account(&s, "fed").await;
+    link(&s, &mut Browser::default(), &acct).await;
+    let token = idp.access_token(CLIENT_ID);
+    let (st, j) = trade_token(&s, "example", &token, "box one").await;
+    assert_eq!((st, &j["did"], &j["accountCreated"]), (200, &json!(acct.did), &json!(false)), "{j}");
+    let first = j["password"].as_str().unwrap().to_string();
+    let (st, sess) = signs_in(&s, &acct.did, &first).await;
+    assert_eq!((st, &sess["did"]), (200, &json!(acct.did)), "{sess}");
+    let (_, list) = s.bearer(&acct.jwt, "com.atproto.server.listAppPasswords", false, None).await;
+    assert_eq!(list["passwords"][0]["name"], json!("box one"), "{list}");
+    assert_eq!(list["passwords"][0]["privileged"], json!(false), "{list}");
+    // the same name again replaces it, and the old one stops working
+    let (st, j) = trade_token(&s, "example", &token, "box one").await;
+    assert_eq!(st, 200, "{j}");
+    assert_ne!(j["password"].as_str().unwrap(), first);
+    assert_eq!(signs_in(&s, &acct.did, &first).await.0, 401);
+    assert_eq!(signs_in(&s, &acct.did, j["password"].as_str().unwrap()).await.0, 200);
+    let (_, list) = s.bearer(&acct.jwt, "com.atproto.server.listAppPasswords", false, None).await;
+    assert_eq!(list["passwords"].as_array().unwrap().len(), 1, "{list}");
+
+    // refused: a made-up token, another client's, one no longer live, a
+    // provider the operator didn't name, a provider that isn't there
+    assert_eq!(trade_token(&s, "example", "at-nobody-issued-this", "x").await.0, 401);
+    let theirs = idp.access_token("some-other-client");
+    assert_eq!(trade_token(&s, "example", &theirs, "x").await.0, 401, "issued to another client");
+    let dead = idp.access_token(CLIENT_ID);
+    idp.state.lock().access.get_mut(&dead).unwrap().1 = false;
+    assert_eq!(trade_token(&s, "example", &dead, "x").await.0, 401, "no longer live");
+    let elsewhere = unnamed.access_token(CLIENT_ID);
+    assert_eq!(trade_token(&s, "unnamed", &elsewhere, "x").await.0, 401, "not named by the operator");
+    assert_eq!(trade_token(&s, "nowhere", &token, "x").await.0, 401);
+    assert_eq!(trade_token(&s, "example", &token, "").await.0, 400, "a name is needed");
+
+    // a second factor is never skipped
+    enable_totp(&s, &acct).await;
+    let (st, j) = trade_token(&s, "example", &token, "box two").await;
+    assert_eq!(st, 401, "{j}");
+    assert!(j["message"].as_str().unwrap().contains("second sign-in step"), "{j}");
+
+    // nobody's identity yet: an account is made, its handle from the address
+    {
+        let mut st = idp.state.lock();
+        st.sub = "user-2".into();
+        st.email = Some("First.Last+tag@Example.com".into());
+    }
+    let (st, j) = trade_token(&s, "example", &token, "box").await;
+    assert_eq!((st, &j["accountCreated"]), (200, &json!(true)), "{j}");
+    assert_eq!(j["handle"], json!("first-last.vlpds.test"), "{j}");
+    let did = j["did"].as_str().unwrap().to_string();
+    assert_eq!(signs_in(&s, &did, j["password"].as_str().unwrap()).await.0, 200);
+    let (st, again) = trade_token(&s, "example", &token, "box").await;
+    assert_eq!((st, &again["did"], &again["accountCreated"]), (200, &json!(did), &json!(false)), "{again}");
+    // the next person whose address gives the same name gets the next one
+    {
+        let mut st = idp.state.lock();
+        st.sub = "user-3".into();
+        st.email = Some("first_last@example.com".into());
+    }
+    let (st, j) = trade_token(&s, "example", &token, "box").await;
+    assert_eq!((st, &j["handle"]), (200, &json!("first-last-2.vlpds.test")), "{j}");
+
+    // a provider with signup off makes no account
+    closed.state.lock().sub = "user-9".into();
+    let t = closed.access_token(CLIENT_ID);
+    let (st, j) = trade_token(&s, "closed", &t, "box").await;
+    assert_eq!((st, &j["error"]), (403, &json!("NoAccount")), "{j}");
+}
+
+/// Under `--invite-required` only an invite-exempt provider's token makes an account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_token_makes_an_account_only_where_no_invite_is_asked() {
+    let s = spawn_with(|c| {
+        c.invite_required = true;
+        c.token_app_password_providers = vec!["example".into(), "second".into()];
+    })
+    .await;
+    let idp = Idp::start().await;
+    add_provider(&s, &idp, "example", json!({"signup": "open", "inviteExempt": true, "trustEmail": true})).await;
+    let other = Idp::start().await;
+    add_provider(&s, &other, "second", json!({"signup": "open", "trustEmail": true})).await;
+    let (st, j) = trade_token(&s, "second", &other.access_token(CLIENT_ID), "box").await;
+    assert_eq!((st, &j["error"]), (403, &json!("NoAccount")), "{j}");
+    let (st, j) = trade_token(&s, "example", &idp.access_token(CLIENT_ID), "box").await;
+    // `person` is a reserved name, so the address gives the next one
+    assert_eq!((st, &j["handle"]), (200, &json!("person-2.vlpds.test")), "{j}");
 }

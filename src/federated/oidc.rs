@@ -2,6 +2,8 @@
 //! JWKS (cached, through the client for operator-configured upstreams),
 //! client authentication, the code exchange and the id_token checks. The
 //! identity comes only from a validated id_token: there is no userinfo call.
+//! The one exception is [`Oidc::token_identity`], for a client that holds a
+//! provider access token and no browser: there the provider is asked.
 
 use super::config::{AuthMethod, Provider, SecretRef};
 use crate::oauth::jose::DecodedJwt;
@@ -34,6 +36,11 @@ pub struct Discovery {
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub jwks_uri: String,
+    /// RFC 7662 and OIDC Core 5.3: asked only by [`Oidc::token_identity`].
+    #[serde(default)]
+    pub introspection_endpoint: Option<String>,
+    #[serde(default)]
+    pub userinfo_endpoint: Option<String>,
     #[serde(default)]
     pub authorization_response_iss_parameter_supported: bool,
     /// The issuer is on the operator's network ([`issuer_internal`]).
@@ -241,7 +248,8 @@ impl Oidc {
             return Err(err("discovery", format!("issuer is {:?}, not the configured {:?}", d.issuer, p.issuer)));
         }
         d.internal = internal;
-        for u in [&d.authorization_endpoint, &d.token_endpoint, &d.jwks_uri] {
+        let asked = [&d.authorization_endpoint, &d.token_endpoint, &d.jwks_uri];
+        for u in asked.into_iter().chain(&d.introspection_endpoint).chain(&d.userinfo_endpoint) {
             super::config::url_ok(u, dev_mode).map_err(|e| err("discovery", e))?;
             if !internal {
                 let parsed = reqwest::Url::parse(u).map_err(|e| err("discovery", e.to_string()))?;
@@ -381,24 +389,15 @@ impl Oidc {
         Ok(jwt)
     }
 
-    /// The token endpoint's id_token for `code`.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn exchange(
+    /// The client's own authentication for a call to the provider: fields
+    /// added to `form`, or the Basic credentials to send.
+    async fn client_auth(
         &self,
         secrets: &crate::secrets::Secrets,
         p: &Provider,
         d: &Discovery,
-        code: &str,
-        verifier: &str,
-        redirect_uri: &str,
-        dev_mode: bool,
-    ) -> Result<String, OidcError> {
-        let mut form: Vec<(&str, String)> = vec![
-            ("grant_type", "authorization_code".into()),
-            ("code", code.into()),
-            ("redirect_uri", redirect_uri.into()),
-            ("code_verifier", verifier.into()),
-        ];
+        form: &mut Vec<(&'static str, String)>,
+    ) -> Result<Option<String>, OidcError> {
         let mut basic = None;
         match p.client_auth.method {
             AuthMethod::ClientSecretBasic => {
@@ -430,6 +429,90 @@ impl Oidc {
                 form.push(("client_assertion", jwt));
             }
         }
+        Ok(basic)
+    }
+
+    /// Whose access token this is, for a client with no browser: the
+    /// provider says the token is live and was issued to this client
+    /// (introspection, RFC 7662, as this client), then who it is for
+    /// (userinfo, whose `sub` is the id_token's). Nothing in the token is
+    /// read here, so an opaque one works.
+    pub async fn token_identity(
+        &self,
+        secrets: &crate::secrets::Secrets,
+        p: &Provider,
+        d: &Discovery,
+        token: &str,
+        dev_mode: bool,
+    ) -> Result<Identity, OidcError> {
+        if token.is_empty() || token.len() > MAX_ID_TOKEN_BYTES || token.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
+            return Err(err("introspect", "not a token"));
+        }
+        let (Some(introspect), Some(userinfo)) = (&d.introspection_endpoint, &d.userinfo_endpoint) else {
+            return Err(err("introspect", "the provider names no introspection or userinfo endpoint"));
+        };
+        let mut form: Vec<(&'static str, String)> =
+            vec![("token", token.into()), ("token_type_hint", "access_token".into())];
+        let basic = self.client_auth(secrets, p, d, &mut form).await?;
+        let rb = request(reqwest::Method::POST, introspect, d.internal, dev_mode, "introspect")?;
+        let fut = async {
+            let mut rb = rb.header(reqwest::header::ACCEPT, "application/json").form(&form);
+            if let Some(b) = &basic {
+                rb = rb.header(reqwest::header::AUTHORIZATION, format!("Basic {b}"));
+            }
+            let r = rb.send().await.map_err(|e| err("introspect", e.to_string()))?;
+            let status = r.status();
+            let b = read_capped(r, MAX_TOKEN_RESPONSE_BYTES, "introspect").await?;
+            if !status.is_success() {
+                return Err(err("introspect", format!("HTTP {}", status.as_u16())));
+            }
+            serde_json::from_slice::<J>(&b).map_err(|_| err("introspect", "not JSON"))
+        };
+        let r =
+            tokio::time::timeout(CALL_DEADLINE, fut).await.map_err(|_| err("introspect", "timed out")).and_then(|r| r);
+        crate::metrics::oidc_request(&p.id, "introspect", r.is_ok());
+        let seen = r?;
+        check_introspection(p, &seen, now_secs())?;
+        let rb = request(reqwest::Method::GET, userinfo, d.internal, dev_mode, "userinfo")?;
+        let fut = async {
+            let r = rb
+                .header(reqwest::header::ACCEPT, "application/json")
+                .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+                .send()
+                .await
+                .map_err(|e| err("userinfo", e.to_string()))?;
+            let status = r.status();
+            let b = read_capped(r, MAX_TOKEN_RESPONSE_BYTES, "userinfo").await?;
+            if !status.is_success() {
+                return Err(err("userinfo", format!("HTTP {}", status.as_u16())));
+            }
+            serde_json::from_slice::<J>(&b).map_err(|_| err("userinfo", "not JSON"))
+        };
+        let r =
+            tokio::time::timeout(CALL_DEADLINE, fut).await.map_err(|_| err("userinfo", "timed out")).and_then(|r| r);
+        crate::metrics::oidc_request(&p.id, "userinfo", r.is_ok());
+        identity_of(p, &p.issuer, &r?, "userinfo")
+    }
+
+    /// The token endpoint's id_token for `code`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exchange(
+        &self,
+        secrets: &crate::secrets::Secrets,
+        p: &Provider,
+        d: &Discovery,
+        code: &str,
+        verifier: &str,
+        redirect_uri: &str,
+        dev_mode: bool,
+    ) -> Result<String, OidcError> {
+        let mut form: Vec<(&str, String)> = vec![
+            ("grant_type", "authorization_code".into()),
+            ("code", code.into()),
+            ("redirect_uri", redirect_uri.into()),
+            ("code_verifier", verifier.into()),
+        ];
+        let basic = self.client_auth(secrets, p, d, &mut form).await?;
         let rb = request(reqwest::Method::POST, &d.token_endpoint, d.internal, dev_mode, "token")?;
         let fut = async {
             let mut rb = rb.header(reqwest::header::ACCEPT, "application/json").form(&form);
@@ -626,6 +709,35 @@ pub fn check_claims(p: &Provider, c: &J, nonce: &str, now: i64) -> Result<Identi
     if nonce.is_empty() || !crate::auth::ct_eq(got.as_bytes(), nonce.as_bytes()) {
         return bad("nonce mismatch".into());
     }
+    identity_of(p, iss, c, "id_token")
+}
+
+/// What the provider says of a token it was shown: live, and issued to this
+/// client. A token another client of the same issuer was given is refused.
+pub fn check_introspection(p: &Provider, c: &J, now: i64) -> Result<(), OidcError> {
+    let bad = |m: &str| Err(err("introspect", m));
+    if c.get("active").and_then(|v| v.as_bool()) != Some(true) {
+        return bad("the token is not active");
+    }
+    if c.get("client_id").and_then(|v| v.as_str()) != Some(p.client_id.as_str()) {
+        return bad("the token was not issued to this client");
+    }
+    if c.get("iss").and_then(|v| v.as_str()).is_some_and(|i| i != p.issuer) {
+        return bad("iss mismatch");
+    }
+    if c.get("token_type").and_then(|v| v.as_str()).is_some_and(|t| !t.eq_ignore_ascii_case("bearer")) {
+        return bad("not a bearer token");
+    }
+    if num(c, "exp").is_some_and(|e| e <= now) {
+        return bad("expired");
+    }
+    Ok(())
+}
+
+/// The identity in a provider's claims (an id_token's, or userinfo's),
+/// after the provider's required claims.
+fn identity_of(p: &Provider, iss: &str, c: &J, kind: &'static str) -> Result<Identity, OidcError> {
+    let bad = |m: String| Err(err(kind, m));
     let sub = c.get("sub").and_then(|v| v.as_str()).unwrap_or("");
     if sub.is_empty() || sub.len() > MAX_SUB {
         return bad("no usable sub".into());
