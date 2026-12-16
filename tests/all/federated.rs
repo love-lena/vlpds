@@ -2231,3 +2231,84 @@ async fn a_provider_token_makes_an_account_only_where_no_invite_is_asked() {
     // `person` is a reserved name, so the address gives the next one
     assert_eq!((st, &j["handle"]), (200, &json!("person-2.vlpds.test")), "{j}");
 }
+
+const TICKET_TYPE: &str = "urn:vlpds:params:oauth:token-type:sign-in-ticket";
+
+async fn exchange_ticket(s: &Srv, key: &DpopKey, ticket: &str) -> Resp {
+    let client = machine_client(s);
+    let pairs = [
+        ("grant_type", TOKEN_EXCHANGE),
+        ("client_id", client.as_str()),
+        ("subject_token", ticket),
+        ("subject_token_type", TICKET_TYPE),
+    ];
+    as_post(s, key, "/oauth/token", &pairs).await
+}
+
+async fn ticket_for(s: &Srv, did: &str) -> String {
+    let (st, j) = admin_post(s, "vlpds.admin.createSignInTicket", json!({"did": did, "reason": "a test"})).await;
+    assert_eq!(st, 200, "{j}");
+    j["ticket"].as_str().unwrap().to_string()
+}
+
+/// An account no provider vouches for gets a machine's OAuth session from a
+/// ticket the operator minted: once, for that account, only an admin's to
+/// mint, and neither minted nor taken while the switch is off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operators_ticket_is_exchanged_once_for_an_oauth_session() {
+    let s = spawn_with(|c| c.sign_in_tickets = true).await;
+    let acct = create_account(&s, "tkt").await;
+    let key = DpopKey::new();
+    let refused = |r: Resp| (r.status, r.body["error"].clone());
+    let no = (400, json!("invalid_grant"));
+
+    let ticket = ticket_for(&s, &acct.did).await;
+    let r = exchange_ticket(&s, &key, &ticket).await;
+    assert_eq!(
+        (r.status, &r.body["sub"], &r.body["account_created"]),
+        (200, &json!(acct.did), &json!(false)),
+        "{}",
+        r.body
+    );
+    assert_eq!(r.body["scope"], json!("atproto transition:generic"), "{}", r.body);
+    let access = r.body["access_token"].as_str().unwrap().to_string();
+    let who = xrpc_dpop(&s, &key, &access, "GET", "com.atproto.server.getSession", None).await;
+    assert_eq!((who.status, &who.body["did"]), (200, &json!(acct.did)), "{}", who.body);
+    // an ordinary machine session from here: it refreshes
+    let r2 = machine_refresh(&s, &key, r.body["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(r2.status, 200, "{}", r2.body);
+
+    // spent, also for another key and for a node that forgot what it saw
+    assert_eq!(refused(exchange_ticket(&s, &key, &ticket).await), no);
+    vlpds::oauth::util::forget_replays(&s.app);
+    assert_eq!(refused(exchange_ticket(&s, &DpopKey::new(), &ticket).await), no);
+
+    // not a ticket, and one whose account was swapped
+    assert_eq!(refused(exchange_ticket(&s, &key, "tkt-bm9wZQ.x.1.bm9wZQ").await), no);
+    let other = create_account(&s, "tkt2").await;
+    let fresh = ticket_for(&s, &acct.did).await;
+    let rest = fresh.split_once('.').unwrap().1;
+    let swapped = format!("tkt-{}.{rest}", vlpds::oauth::util::b64u(other.did.as_bytes()));
+    assert_eq!(refused(exchange_ticket(&s, &key, &swapped).await), no);
+    // which did not spend the real one
+    assert_eq!(exchange_ticket(&s, &key, &fresh).await.status, 200);
+
+    // minting is an admin's, needs a reason and an account that is here
+    let body = json!({"did": acct.did, "reason": "a test"});
+    let (st, _) = s.bearer(&acct.jwt, "vlpds.admin.createSignInTicket", true, Some(body)).await;
+    assert!(st == 401 || st == 403, "{st}");
+    let (st, j) = admin_post(&s, "vlpds.admin.createSignInTicket", json!({"did": acct.did, "reason": " "})).await;
+    assert_eq!((st, &j["error"]), (400, &json!("InvalidRequest")), "{j}");
+    let (st, j) =
+        admin_post(&s, "vlpds.admin.createSignInTicket", json!({"did": "did:plc:nobody", "reason": "x"})).await;
+    assert_ne!(st, 200, "{j}");
+
+    // off: the same server secret's ticket is refused, and none is minted
+    let off = spawn_with(|_| {}).await;
+    let theirs = create_account(&off, "tkt3").await;
+    let (st, j) = admin_post(&off, "vlpds.admin.createSignInTicket", json!({"did": theirs.did, "reason": "x"})).await;
+    assert_eq!((st, &j["error"]), (400, &json!("NotEnabled")), "{j}");
+    let key32 = vlpds::oauth::util::derive_secret(&off.app.config.jwt_secret, "sign-in-ticket");
+    let (forged, _) = vlpds::oauth::ticket::mint(&key32, &theirs.did);
+    assert_eq!(refused(exchange_ticket(&off, &key, &forged).await), no);
+}

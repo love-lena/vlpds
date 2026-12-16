@@ -49,6 +49,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/xrpc/vlpds.admin.setBlobQuota", post(set_blob_quota))
         .route("/xrpc/vlpds.admin.listOverQuota", get(list_over_quota))
         .route("/xrpc/vlpds.admin.resetSecondFactors", post(reset_second_factors))
+        .route("/xrpc/vlpds.admin.createSignInTicket", post(create_sign_in_ticket))
 }
 
 /// The client address for audit entries (as the rate-limit config's).
@@ -1321,6 +1322,45 @@ async fn reset_second_factors(
     let e = audit(&app, &who, "second_factors.reset", Some(&subject), Some(&reason), None, Some(detail)).await?;
     let result = r?;
     Ok(Json(json!({"did": inp.did, "result": result, "auditId": e.id})))
+}
+
+#[derive(Deserialize)]
+struct SignInTicketIn {
+    did: String,
+    reason: String,
+    actor: Option<String>,
+}
+
+/// A sign-in ticket for an account (`crate::oauth::ticket`): whoever
+/// exchanges it is that account, so it is audited before it is handed
+/// over, with its reason. The entry never holds the ticket.
+async fn create_sign_in_ticket(
+    State(app): AppState,
+    Auth(creds): Auth,
+    ClientIp(ip): ClientIp,
+    Json(inp): Json<SignInTicketIn>,
+) -> XResult<Json<J>> {
+    require_admin(&creds)?;
+    if !app.config.sign_in_tickets {
+        return Err(XrpcError::bad("NotEnabled", "sign-in tickets are off (--sign-in-tickets)"));
+    }
+    let reason = bounded_text("reason", &inp.reason, MAX_REASON)?;
+    if reason.is_empty() {
+        return Err(XrpcError::bad("InvalidRequest", "a reason is required"));
+    }
+    app.account(&inp.did).await.map_err(|e| {
+        if e.error == "AccountNotFound" {
+            not_here(format!("{} has no account on this PDS", inp.did))
+        } else {
+            e
+        }
+    })?;
+    let (ticket, exp) = super::oauth::sign_in_ticket(&app, &inp.did);
+    let who = Who::of(&creds, inp.actor.as_deref(), ip);
+    let subject = SubjectRef::account(&inp.did);
+    let detail = json!({"expiresIn": crate::oauth::ticket::TTL});
+    let e = audit(&app, &who, "signin_ticket.create", Some(&subject), Some(&reason), None, Some(detail)).await?;
+    Ok(Json(json!({"did": inp.did, "ticket": ticket, "expiresAt": exp, "auditId": e.id})))
 }
 
 #[derive(Deserialize)]
