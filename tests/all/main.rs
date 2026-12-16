@@ -29,6 +29,7 @@ mod auth_caches;
 mod backlinks;
 mod blob_deletes;
 mod blob_gc_race;
+mod blob_upload_concurrency;
 mod blobs;
 mod branding;
 mod bulk_create;
