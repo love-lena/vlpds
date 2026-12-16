@@ -98,6 +98,7 @@ mod kem_keys;
 mod key_rotation;
 mod lexicons;
 mod link_previews;
+mod list_repos_big_repo;
 mod list_repos_scale;
 mod log_pipeline;
 mod log_retention;

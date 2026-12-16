@@ -518,27 +518,42 @@ impl ImportState {
 
 /// The keys of one family (or a narrower prefix such as
 /// [`collection_family`]) across slots, in (slot, key) order. Slot-major
-/// keys interleave families, so the scan seeks from the end of one slot's
-/// run to the next slot's: an empty slot costs nothing (the seek lands on
+/// keys interleave families, so the scan jumps from the end of one slot's
+/// run to the next slot's: an empty slot costs nothing (the jump lands on
 /// the next key that exists). A shard's DB holds only its own slots (a
 /// projection hides the rest), so no slot bounds are needed.
-pub struct FamilyScan {
+///
+/// A jump opens a new scan at its target. `DbIterator::seek` instead walks
+/// a sorted run table by table, reading from each one it passes, so a seek
+/// over one large repo's rows cost a read per 64 MiB of that repo.
+pub struct FamilyScan<'a, R: slatedb::DbReadOps + ?Sized> {
+    db: &'a R,
+    opts: slatedb::config::ScanOptions,
     iter: slatedb::DbIterator,
     fam: Vec<u8>,
 }
 
-impl FamilyScan {
+impl<'a, R: slatedb::DbReadOps + Sync + ?Sized> FamilyScan<'a, R> {
     /// `start` is a full slot-major key, inclusive; None starts at slot 0.
-    pub async fn new<R: slatedb::DbReadOps + ?Sized>(
-        db: &R,
+    /// Over a `Db`, each jump reads the DB as it is then; over a snapshot,
+    /// the whole scan reads one state.
+    pub async fn new(
+        db: &'a R,
         fam: &[u8],
         start: Option<Vec<u8>>,
         opts: &slatedb::config::ScanOptions,
-    ) -> Result<FamilyScan, slatedb::Error> {
+    ) -> Result<FamilyScan<'a, R>, slatedb::Error> {
         let lo = start.unwrap_or_else(|| slot_family(0, fam));
-        let hi = vec![SLOT_TAG + 1];
-        let iter = db.scan_with_options(lo..hi, opts).await?;
-        Ok(FamilyScan { iter, fam: fam.to_vec() })
+        let iter = Self::scan_from(db, lo, opts).await?;
+        Ok(FamilyScan { db, opts: opts.clone(), iter, fam: fam.to_vec() })
+    }
+
+    async fn scan_from(
+        db: &R,
+        lo: Vec<u8>,
+        opts: &slatedb::config::ScanOptions,
+    ) -> Result<slatedb::DbIterator, slatedb::Error> {
+        db.scan_with_options(lo..vec![SLOT_TAG + 1], opts).await
     }
 
     pub async fn next(&mut self) -> Result<Option<slatedb::KeyValue>, slatedb::Error> {
@@ -557,7 +572,7 @@ impl FamilyScan {
             } else {
                 slot_family(slot + 1, &self.fam)
             };
-            self.iter.seek(target).await?;
+            self.iter = Self::scan_from(self.db, target, &self.opts).await?;
         }
     }
 }
