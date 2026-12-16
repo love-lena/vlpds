@@ -592,6 +592,23 @@ pub const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchang
 pub const MACHINE_PATH: &str = "/oauth/machine-client-metadata.json";
 /// What an app password with full access reaches, and no more.
 pub const MACHINE_SCOPE: &str = "atproto transition:generic";
+/// With `--spaces`, the spaces its owner governs as well: make, change and
+/// delete them, and write and read the owner's records in them. An app
+/// password reaches no space, so without these a machine's session could
+/// not either. Of a space someone else governs it lists and reads only the
+/// owner's own repo there, and writes nothing: `authority` is left at its
+/// default (`self`) in the other two.
+pub const MACHINE_SPACE_SCOPE: &str = "space:*?authority=*&action=read_self space:*?collection=* \
+space:*?action=read_self&manage=create&manage=update&manage=delete";
+
+/// Every scope a machine's session is given unless it asks for fewer.
+pub fn machine_scope(spaces: bool) -> String {
+    if spaces {
+        format!("{MACHINE_SCOPE} {MACHINE_SPACE_SCOPE}")
+    } else {
+        MACHINE_SCOPE.to_string()
+    }
+}
 
 pub fn machine_id(public_url: &str) -> String {
     format!("{}{MACHINE_PATH}", public_url.trim_end_matches('/'))
@@ -599,7 +616,7 @@ pub fn machine_id(public_url: &str) -> String {
 
 /// Not a document `validate_metadata` would take from anyone else: no
 /// redirect, no authorization code, and a grant no fetched client may name.
-pub fn machine_metadata(public_url: &str) -> J {
+pub fn machine_metadata(public_url: &str, spaces: bool) -> J {
     let origin = public_url.trim_end_matches('/');
     let host = reqwest::Url::parse(origin).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
     json!({
@@ -607,7 +624,7 @@ pub fn machine_metadata(public_url: &str) -> J {
         "client_name": format!("{host} (machines signed in for their owner)"),
         "client_uri": origin,
         "redirect_uris": [],
-        "scope": MACHINE_SCOPE,
+        "scope": machine_scope(spaces),
         "grant_types": [TOKEN_EXCHANGE, "refresh_token"],
         "response_types": [],
         "application_type": "native",
@@ -616,12 +633,12 @@ pub fn machine_metadata(public_url: &str) -> J {
     })
 }
 
-fn machine_client(public_url: &str) -> Client {
+fn machine_client(public_url: &str, spaces: bool) -> Client {
     Client {
         id: machine_id(public_url),
-        metadata: machine_metadata(public_url),
+        metadata: machine_metadata(public_url, spaces),
         redirect_uris: Vec::new(),
-        scopes: MACHINE_SCOPE.split(' ').map(String::from).collect(),
+        scopes: machine_scope(spaces).split(' ').map(String::from).collect(),
         grant_types: vec![TOKEN_EXCHANGE.into(), "refresh_token".into()],
         response_types: Vec::new(),
         auth_method: "none".into(),
@@ -635,13 +652,19 @@ fn machine_client(public_url: &str) -> Client {
 pub const JWKS_FETCH_FAILED: &str = "Unable to obtain jwks from";
 
 /// `public_url`: this server's, so its own UI's client is built here
-/// rather than fetched from itself.
-pub async fn get_client(client_id: &str, dev_mode: bool, public_url: &str) -> Result<Arc<Client>, OAuthError> {
+/// rather than fetched from itself. `spaces`: whether it runs Spaces, which
+/// widens what its machines' client may ask for.
+pub async fn get_client(
+    client_id: &str,
+    dev_mode: bool,
+    public_url: &str,
+    spaces: bool,
+) -> Result<Arc<Client>, OAuthError> {
     if let Some(c) = CLIENTS.get(client_id) {
         return Ok(c);
     }
     let client = Arc::new(if client_id == machine_id(public_url) {
-        machine_client(public_url)
+        machine_client(public_url, spaces)
     } else if client_id == first_party_id(public_url) {
         parse_client_id(client_id, dev_mode)?;
         validate_metadata(client_id, first_party_metadata(public_url), false, dev_mode)?

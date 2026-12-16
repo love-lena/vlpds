@@ -2312,3 +2312,64 @@ async fn an_operators_ticket_is_exchanged_once_for_an_oauth_session() {
     let (forged, _) = vlpds::oauth::ticket::mint(&key32, &theirs.did);
     assert_eq!(refused(exchange_ticket(&off, &key, &forged).await), no);
 }
+
+/// With Spaces on, a machine's session reaches its owner's spaces, which an
+/// app password never does: it makes one, writes into it and reads it back,
+/// and another account's machine gets nothing of it. Without Spaces the
+/// client declares none of that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_machines_session_reaches_its_owners_spaces_when_spaces_run() {
+    let s = spawn_with(|c| {
+        c.sign_in_tickets = true;
+        c.spaces = true;
+    })
+    .await;
+    let client: J = s.http.get(machine_client(&s)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(client["scope"], json!(vlpds::oauth::client::machine_scope(true)), "{client}");
+    let owner = create_account(&s, "spm").await;
+    let key = DpopKey::new();
+    let r = exchange_ticket(&s, &key, &ticket_for(&s, &owner.did).await).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let scope = r.body["scope"].as_str().unwrap();
+    assert!(scope.starts_with("atproto transition:generic space:"), "{scope}");
+    let access = r.body["access_token"].as_str().unwrap().to_string();
+
+    let (kind, coll) = ("com.example.notebook", "com.example.note");
+    let made = xrpc_dpop(
+        &s,
+        &key,
+        &access,
+        "POST",
+        "com.atproto.space.createSpace",
+        Some(json!({"spaceType": kind, "skey": "mine", "policy": {"$type": "com.atproto.personalspace.policy"}})),
+    )
+    .await;
+    let space = format!("at:space/{}/{kind}/mine", owner.did);
+    assert_eq!((made.status, &made.body["space"]), (200, &json!(space)), "{}", made.body);
+    let record = json!({"$type": coll, "text": "kept to myself"});
+    let write = json!({"space": space, "repo": owner.did, "collection": coll, "rkey": "one", "record": record});
+    let w = xrpc_dpop(&s, &key, &access, "POST", "com.atproto.space.createRecord", Some(write.clone())).await;
+    assert_eq!(w.status, 200, "{}", w.body);
+    let read = format!("com.atproto.space.getRecord?space={space}&repo={}&collection={coll}&rkey=one", owner.did);
+    let got = xrpc_dpop(&s, &key, &access, "GET", &read, None).await;
+    assert_eq!((got.status, &got.body["value"]["text"]), (200, &json!("kept to myself")), "{}", got.body);
+    let listed = xrpc_dpop(&s, &key, &access, "GET", "com.atproto.space.listSpaces", None).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+
+    // another account's machine: no read, and no write into a space that is not its own
+    let other = create_account(&s, "spm2").await;
+    let theirs = DpopKey::new();
+    let r = exchange_ticket(&s, &theirs, &ticket_for(&s, &other.did).await).await;
+    let token = r.body["access_token"].as_str().unwrap().to_string();
+    let got = xrpc_dpop(&s, &theirs, &token, "GET", &read, None).await;
+    assert_ne!(got.status, 200, "{}", got.body);
+    let mut into = write.clone();
+    into["repo"] = json!(other.did);
+    let w = xrpc_dpop(&s, &theirs, &token, "POST", "com.atproto.space.createRecord", Some(into)).await;
+    assert_eq!((w.status, &w.body["error"]), (403, &json!("ScopeMissingError")), "{}", w.body);
+
+    // off: the client declares no space scope, and a session has none
+    let off = spawn_with(|c| c.sign_in_tickets = true).await;
+    let client: J = off.http.get(machine_client(&off)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(client["scope"], json!("atproto transition:generic"), "{client}");
+}
