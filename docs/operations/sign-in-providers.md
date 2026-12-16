@@ -378,6 +378,11 @@ is listed on the account page under the client's name and revoked there, or by t
   request, no redirect.
 - `scope` may ask for less than the client's `atproto transition:generic`, which is what an app
   password with full access reaches. Default: all of it.
+- With `--spaces` the client also declares the [spaces](../spaces/index.md) its owner governs:
+  make, change and delete them, and write and read the owner's records in them. An app
+  password reaches no space, so without these a machine could not either. In a space someone
+  else governs, a machine's session lists and reads the owner's own repo there and writes
+  nothing.
 - The session lasts as a confidential client's does (91 days without a refresh, two years in
   all), not a public client's 14 days: a machine whose session ran out can't send its owner to
   a browser.
