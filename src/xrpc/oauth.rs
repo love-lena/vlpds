@@ -2190,7 +2190,7 @@ async fn exchange_grant(
     } else {
         let provider = need("subject_issuer")?;
         let allowed = &app.config.token_exchange_providers;
-        let t = super::federated::token_account(app, allowed, provider, token, None).await.map_err(exchange_error)?;
+        let t = super::federated::token_account(app, allowed, provider, token).await.map_err(exchange_error)?;
         (t.acct.did.clone(), t.epoch.clone(), Some(t))
     };
     let auth_cred = signed_in.as_ref().map(|t| crate::federated::auth_ref(&t.id.iss, &t.id.sub));

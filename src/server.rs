@@ -114,10 +114,6 @@ pub struct Config {
     /// Default: registration off, which only dev mode accepts.
     pub plc: crate::plc::PlcConfig,
     pub invite_required: bool,
-    /// Sign-in providers (by id) whose access token is traded for an app
-    /// password (`vlpds.server.createProviderAppPassword`). Empty: the
-    /// method refuses everyone.
-    pub token_app_password_providers: Vec<String>,
     /// Sign-in providers (by id) whose access token is exchanged for an
     /// OAuth session at `/oauth/token` (the token-exchange grant). Empty:
     /// the grant is not offered.
@@ -348,7 +344,6 @@ impl Default for Config {
             plc_url: crate::plc::DEFAULT_PLC_URL.into(),
             plc: Default::default(),
             invite_required: false,
-            token_app_password_providers: Vec::new(),
             token_exchange_providers: Vec::new(),
             sign_in_tickets: false,
             registered_clients: Default::default(),
