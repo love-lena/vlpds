@@ -762,6 +762,15 @@ struct Args {
     /// the grant is not offered.
     #[arg(long, env = "VLPDS_TOKEN_EXCHANGE_PROVIDERS", value_delimiter = ',')]
     token_exchange_provider: Vec<String>,
+    /// An OAuth client's metadata document, as JSON, registered with this
+    /// server: the document is used as given and nothing is fetched for it,
+    /// so the client needs no public address (its keys go in `jwks`).
+    /// With `"vlpds_account": "<handle or DID>"` the client is a service's:
+    /// it signs in as that account with its own key (grant_types
+    /// ["client_credentials"], private_key_jwt) and has no browser flow.
+    /// Repeat for more, or give a JSON array (as VLPDS_OAUTH_CLIENTS must).
+    #[arg(long, env = "VLPDS_OAUTH_CLIENTS")]
+    oauth_client: Vec<String>,
     /// With --invite-required: each account earns one invite code per this
     /// many milliseconds of account age (at most 5 unused at a time),
     /// created when it calls getAccountInviteCodes (falls back to the
@@ -1667,6 +1676,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty())
             .collect(),
+        registered_clients: std::sync::Arc::new(
+            vlpds::oauth::registered::parse(&args.oauth_client, args.dev_mode).map_err(|e| anyhow::anyhow!(e))?,
+        ),
         invite_interval: flag_or_env(&args.invite_interval_ms, "PDS_INVITE_INTERVAL")
             .map(|v| v.parse::<u64>().map(Duration::from_millis))
             .transpose()

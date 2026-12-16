@@ -693,6 +693,69 @@ async fn load_client(client_id: &str, dev_mode: bool) -> Result<Client, OAuthErr
     Ok(client)
 }
 
+/// A client the operator registered (`crate::oauth::registered`): its
+/// document is `md` as given, and nothing is ever fetched for it. With
+/// `vlpds_account` it is a service's client, returned with that account.
+pub fn registered(mut md: J, dev_mode: bool) -> Result<(Client, Option<String>), OAuthError> {
+    let bad = |m: &str| OAuthError::invalid_client_metadata(m);
+    let id = md.get("client_id").and_then(|v| v.as_str()).ok_or_else(|| bad("client_id is required"))?.to_string();
+    if !matches!(parse_client_id(&id, dev_mode)?, ClientIdKind::Discoverable(_)) {
+        return Err(bad("a registered client's id is a URL, not a loopback id"));
+    }
+    if md.get("jwks_uri").is_some() {
+        return Err(bad("a registered client gives its keys in jwks: jwks_uri is not fetched"));
+    }
+    let account = match md.as_object_mut().and_then(|o| o.remove("vlpds_account")) {
+        None | Some(J::Null) => None,
+        Some(J::String(a)) if !a.trim().is_empty() => Some(a.trim().to_string()),
+        Some(_) => return Err(bad("vlpds_account must be a handle or a DID")),
+    };
+    let Some(account) = account else {
+        return Ok((validate_metadata(&id, md, false, dev_mode)?, None));
+    };
+    // A service's client: no redirect, no browser, one grant.
+    let gs = |k: &str| md.get(k).and_then(|v| v.as_str());
+    let grant = crate::oauth::registered::SERVICE_GRANT;
+    if str_list(&md, "grant_types")?.as_deref() != Some(&[grant.to_string()]) {
+        return Err(bad(&format!("a client with vlpds_account has grant_types [\"{grant}\"] and no other")));
+    }
+    if str_list(&md, "redirect_uris")?.is_some_and(|r| !r.is_empty()) {
+        return Err(bad("a client with vlpds_account has no redirect_uris"));
+    }
+    if gs("token_endpoint_auth_method") != Some("private_key_jwt")
+        || gs("token_endpoint_auth_signing_alg") != Some("ES256")
+    {
+        return Err(bad("a client with vlpds_account authenticates with private_key_jwt and ES256"));
+    }
+    if md.get("dpop_bound_access_tokens").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(bad("\"dpop_bound_access_tokens\" must be true"));
+    }
+    let scopes: Vec<String> =
+        gs("scope").ok_or_else(|| bad("Missing scope property"))?.split(' ').map(String::from).collect();
+    if !scopes.iter().any(|s| s == "atproto") {
+        return Err(bad("Missing \"atproto\" scope"));
+    }
+    if let Some(d) = has_dup(&scopes) {
+        return Err(bad(&format!("Duplicate scope \"{d}\"")));
+    }
+    let jwks = parse_jwks(md.get("jwks").ok_or_else(|| bad("private_key_jwt auth method requires jwks"))?)?;
+    if jwks.is_empty() {
+        return Err(bad("private_key_jwt auth method requires at least one key in jwks"));
+    }
+    let client = Client {
+        id,
+        redirect_uris: Vec::new(),
+        scopes,
+        grant_types: vec![grant.to_string()],
+        response_types: Vec::new(),
+        auth_method: "private_key_jwt".into(),
+        jwks,
+        loopback: false,
+        metadata: md,
+    };
+    Ok((client, Some(account)))
+}
+
 fn parse_jwks(jwks: &J) -> Result<Vec<J>, OAuthError> {
     let keys = jwks
         .get("keys")

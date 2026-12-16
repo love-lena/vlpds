@@ -122,6 +122,9 @@ pub struct Config {
     /// OAuth session at `/oauth/token` (the token-exchange grant). Empty:
     /// the grant is not offered.
     pub token_exchange_providers: Vec<String>,
+    /// OAuth clients the operator registered (`--oauth-client`), by id:
+    /// their metadata is given, never fetched.
+    pub registered_clients: std::sync::Arc<crate::oauth::registered::Registry>,
     /// None: accounts never earn codes.
     pub invite_interval: Option<Duration>,
     /// 0: from account creation.
@@ -344,6 +347,7 @@ impl Default for Config {
             invite_required: false,
             token_app_password_providers: Vec::new(),
             token_exchange_providers: Vec::new(),
+            registered_clients: Default::default(),
             invite_interval: None,
             invite_epoch_ms: 0,
             mod_service_did: None,
