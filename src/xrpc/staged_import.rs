@@ -557,7 +557,9 @@ pub async fn sweep_pending(app: &Arc<App>) -> Swept {
     for p in app.partitions.owned() {
         let fam = state::IMPORT_FAMILY;
         let scan = async {
-            let mut it = state::FamilyScan::new(p.db.as_ref(), fam, None, &Default::default()).await?;
+            let mut it =
+                state::FamilyScan::new(p.db.as_ref(), state::TableStarts::of(&p.db), fam, None, &Default::default())
+                    .await?;
             while let Some(kv) = it.next().await? {
                 let did = String::from_utf8_lossy(&vlsync_store::keys::key_body(&kv.key)[fam.len()..]).into_owned();
                 if let Ok(s) = state::ImportState::decode(&kv.value) {

@@ -52,7 +52,9 @@ pub async fn prune_before(app: &App, cutoff: u64) -> anyhow::Result<usize> {
     let (mut pruned, mut repos_seen) = (0, 0);
     for p in app.partitions.owned() {
         let opts = slatedb::config::ScanOptions::default();
-        let mut heads = state::FamilyScan::new(&*p.db, state::SPACE_HEAD_FAMILY, None, &opts).await?;
+        let mut heads =
+            state::FamilyScan::new(&*p.db, state::TableStarts::of(&p.db), state::SPACE_HEAD_FAMILY, None, &opts)
+                .await?;
         let mut repos: Vec<(String, SpaceId)> = Vec::new();
         while let Some(kv) = heads.next().await? {
             let Some((did, sid)) = super::rows::did_sid(&kv.key) else { continue };

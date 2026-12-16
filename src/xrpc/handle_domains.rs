@@ -80,9 +80,10 @@ async fn counts_scanned(app: &App, domains: &[String]) -> XResult<ShardCounts> {
     let mut out = Vec::new();
     for p in app.partitions.owned() {
         let mut counts: BTreeMap<String, u64> = domains.iter().map(|d| (d.clone(), 0)).collect();
-        let mut iter = state::FamilyScan::new(p.db.as_ref(), state::ACCOUNT_FAMILY, None, &opts)
-            .await
-            .map_err(XrpcError::from_err)?;
+        let mut iter =
+            state::FamilyScan::new(p.db.as_ref(), state::TableStarts::of(&p.db), state::ACCOUNT_FAMILY, None, &opts)
+                .await
+                .map_err(XrpcError::from_err)?;
         while let Some(kv) = iter.next().await.map_err(XrpcError::from_err)? {
             let Ok(a) = serde_json::from_slice::<Row>(&kv.value) else { continue };
             if a.status.is_some() {

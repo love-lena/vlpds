@@ -217,7 +217,15 @@ async fn admin_handle(s: &TestServer, did: &str, handle: &str) {
 async fn totals_rows(p: &vlpds::partition::Partition) -> Vec<(bytes::Bytes, (vlpds::totals::Totals, bool))> {
     let opts = slatedb::config::ScanOptions::default();
     let mut out = Vec::new();
-    let mut it = vlpds::state::FamilyScan::new(p.db.as_ref(), vlpds::totals::FAMILY, None, &opts).await.unwrap();
+    let mut it = vlpds::state::FamilyScan::new(
+        p.db.as_ref(),
+        vlpds::state::TableStarts::of(&p.db),
+        vlpds::totals::FAMILY,
+        None,
+        &opts,
+    )
+    .await
+    .unwrap();
     while let Some(kv) = it.next().await.unwrap() {
         out.push((kv.key, vlpds::totals::Totals::decode_row(&kv.value).unwrap()));
     }

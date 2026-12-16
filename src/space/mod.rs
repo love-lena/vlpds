@@ -430,7 +430,8 @@ impl Spaces {
     async fn catch_up_registrations(&self, db: &slatedb::Db, epoch: u64) -> anyhow::Result<usize> {
         use crate::state::{self, SpaceId};
         let opts = slatedb::config::ScanOptions::default();
-        let mut scan = state::FamilyScan::new(db, state::SPACE_REG_FAMILY, None, &opts).await?;
+        let mut scan =
+            state::FamilyScan::new(db, state::TableStarts::of(db), state::SPACE_REG_FAMILY, None, &opts).await?;
         let now = vlatproto::tid::now_micros();
         let mut spaces: Vec<(String, SpaceId)> = Vec::new();
         while let Some(kv) = scan.next().await? {
@@ -482,7 +483,14 @@ impl Spaces {
     /// A row that doesn't decode is skipped (and logged), not the shard.
     async fn rescan_outbox(&self, db: &slatedb::Db) -> anyhow::Result<usize> {
         let opts = slatedb::config::ScanOptions::default();
-        let mut scan = crate::state::FamilyScan::new(db, crate::state::SPACE_OUTBOX_FAMILY, None, &opts).await?;
+        let mut scan = crate::state::FamilyScan::new(
+            db,
+            crate::state::TableStarts::of(db),
+            crate::state::SPACE_OUTBOX_FAMILY,
+            None,
+            &opts,
+        )
+        .await?;
         let (mut n, mut bad) = (0, 0);
         while let Some(kv) = scan.next().await? {
             let Some((did, sid)) = rows::did_sid(&kv.key) else { continue };

@@ -328,9 +328,15 @@ async fn local_accounts(app: &App, q: &AccountsQ) -> XResult<J> {
     let start = after.as_deref().map(|d| [state::account_key(d), vec![0]].concat());
     let (mut out, mut examined, mut resume) = (Vec::new(), 0usize, None);
     'shards: for p in owned {
-        let mut iter = state::FamilyScan::new(p.db.as_ref(), state::ACCOUNT_FAMILY, start.clone(), &Default::default())
-            .await
-            .map_err(XrpcError::from_err)?;
+        let mut iter = state::FamilyScan::new(
+            p.db.as_ref(),
+            state::TableStarts::of(&p.db),
+            state::ACCOUNT_FAMILY,
+            start.clone(),
+            &Default::default(),
+        )
+        .await
+        .map_err(XrpcError::from_err)?;
         while let Some(kv) = iter.next().await.map_err(XrpcError::from_err)? {
             let Ok(a) = serde_json::from_slice::<Account>(&kv.value) else { continue };
             examined += 1;
@@ -1100,9 +1106,15 @@ async fn list_mail(State(app): AppState, Auth(creds): Auth, Query(q): Query<Mail
 async fn indexed_lockouts(app: &App) -> XResult<(Vec<(String, &'static str, u64)>, Vec<(Arc<Partition>, Bytes)>)> {
     let (mut entries, mut junk) = (Vec::new(), Vec::new());
     for p in app.partitions.owned() {
-        let mut it = state::FamilyScan::new(p.db.as_ref(), state::LOCKOUT_FAMILY, None, &Default::default())
-            .await
-            .map_err(XrpcError::from_err)?;
+        let mut it = state::FamilyScan::new(
+            p.db.as_ref(),
+            state::TableStarts::of(&p.db),
+            state::LOCKOUT_FAMILY,
+            None,
+            &Default::default(),
+        )
+        .await
+        .map_err(XrpcError::from_err)?;
         while let Some(kv) = it.next().await.map_err(XrpcError::from_err)? {
             let body = &vlsync_store::keys::key_body(&kv.key)[state::LOCKOUT_FAMILY.len()..];
             let parsed = body.iter().rposition(|b| *b == 0).and_then(|i| {
