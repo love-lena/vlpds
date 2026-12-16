@@ -176,9 +176,15 @@ impl Sweeper {
         let fam = crate::state::PRIVATE_FAMILY;
         for p in app.partitions.owned() {
             let start = self.cursors.remove(&p.id);
-            let mut it = crate::state::FamilyScan::new(p.db.as_ref(), fam, start, &Default::default())
-                .await
-                .map_err(server_err)?;
+            let mut it = crate::state::FamilyScan::new(
+                p.db.as_ref(),
+                crate::state::TableStarts::of(&p.db),
+                fam,
+                start,
+                &Default::default(),
+            )
+            .await
+            .map_err(server_err)?;
             let mut examined = 0;
             let mut resume = None;
             while let Some(kv) = it.next().await.map_err(server_err)? {

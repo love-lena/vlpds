@@ -185,7 +185,14 @@ async fn missing(p: &crate::partition::Partition) -> Result<Vec<String>, slatedb
         kem_pubkey: Option<String>,
     }
     let mut out = Vec::new();
-    let mut it = state::FamilyScan::new(p.db.as_ref(), state::ACCOUNT_FAMILY, None, &Default::default()).await?;
+    let mut it = state::FamilyScan::new(
+        p.db.as_ref(),
+        state::TableStarts::of(&p.db),
+        state::ACCOUNT_FAMILY,
+        None,
+        &Default::default(),
+    )
+    .await?;
     while let Some(kv) = it.next().await? {
         let Ok(a) = serde_json::from_slice::<Row>(&kv.value) else { continue };
         if a.kem_pubkey.is_none() && a.status.as_deref() != Some("deleted") {

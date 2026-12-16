@@ -94,6 +94,7 @@ pub async fn scan_totals(app: &App) -> anyhow::Result<Totals> {
         let in_range = |key: &[u8]| vlsync_store::keys::key_slot(key).is_some_and(|s| (s as u32) < range.hi);
         let mut accts = state::FamilyScan::new(
             snap.as_ref(),
+            state::TableStarts::of(&p.db),
             state::ACCOUNT_FAMILY,
             Some(vlsync_store::keys::slot_family(lo, state::ACCOUNT_FAMILY)),
             &opts,
@@ -120,6 +121,7 @@ pub async fn scan_totals(app: &App) -> anyhow::Result<Totals> {
         }
         let mut heads = state::FamilyScan::new(
             snap.as_ref(),
+            state::TableStarts::of(&p.db),
             state::HEAD_FAMILY,
             Some(vlsync_store::keys::slot_family(lo, state::HEAD_FAMILY)),
             &opts,

@@ -210,7 +210,10 @@ async fn local_spaces(app: &App) -> XResult<LocalSpaces> {
         // a split's children hold the parent's rows until they're swept
         let range = layout.range_of(p.id);
         let ours = |k: &[u8]| vlsync_store::keys::key_slot(k).is_some_and(|s| range.is_none_or(|r| r.contains(s)));
-        let mut scan = state::FamilyScan::new(p.db.as_ref(), state::SPACE_FAMILY, None, &opts).await.map_err(err)?;
+        let mut scan =
+            state::FamilyScan::new(p.db.as_ref(), state::TableStarts::of(&p.db), state::SPACE_FAMILY, None, &opts)
+                .await
+                .map_err(err)?;
         while let Some(kv) = scan.next().await.map_err(err)? {
             if !ours(&kv.key) {
                 continue;
@@ -225,7 +228,9 @@ async fn local_spaces(app: &App) -> XResult<LocalSpaces> {
             }
         }
         let mut scan =
-            state::FamilyScan::new(p.db.as_ref(), state::SPACE_HEAD_FAMILY, None, &opts).await.map_err(err)?;
+            state::FamilyScan::new(p.db.as_ref(), state::TableStarts::of(&p.db), state::SPACE_HEAD_FAMILY, None, &opts)
+                .await
+                .map_err(err)?;
         while let Some(kv) = scan.next().await.map_err(err)? {
             if !ours(&kv.key) {
                 continue;

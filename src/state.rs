@@ -516,6 +516,30 @@ impl ImportState {
     }
 }
 
+/// The first key of every table in a DB's sorted runs, in key order: what a
+/// [`FamilyScan`] needs to tell how many tables a jump passes.
+#[derive(Clone, Default)]
+pub struct TableStarts {
+    keys: std::sync::Arc<Vec<Bytes>>,
+    runs: usize,
+}
+
+impl TableStarts {
+    pub fn of(db: &slatedb::Db) -> TableStarts {
+        let m = db.manifest();
+        let mut keys: Vec<Bytes> =
+            m.compacted().iter().flat_map(|r| r.sst_views()).filter_map(|v| v.sst.info.first_entry.clone()).collect();
+        keys.sort_unstable();
+        TableStarts { keys: keys.into(), runs: m.compacted().len() }
+    }
+
+    /// Tables that start after `from` and at or before `to`.
+    fn between(&self, from: &[u8], to: &[u8]) -> usize {
+        let upto = |k: &[u8]| self.keys.partition_point(|t| t.as_ref() <= k);
+        upto(to).saturating_sub(upto(from))
+    }
+}
+
 /// The keys of one family (or a narrower prefix such as
 /// [`collection_family`]) across slots, in (slot, key) order. Slot-major
 /// keys interleave families, so the scan jumps from the end of one slot's
@@ -523,11 +547,14 @@ impl ImportState {
 /// the next key that exists). A shard's DB holds only its own slots (a
 /// projection hides the rest), so no slot bounds are needed.
 ///
-/// A jump opens a new scan at its target. `DbIterator::seek` instead walks
-/// a sorted run table by table, reading from each one it passes, so a seek
-/// over one large repo's rows cost a read per 64 MiB of that repo.
+/// A jump is a seek, unless it passes more tables than the DB has sorted
+/// runs: `DbIterator::seek` walks a run table by table and reads from each
+/// one it passes, so a seek over one large repo's rows cost a read per
+/// 64 MiB of that repo. Such a jump opens a new scan at its target, which
+/// reads one table per run.
 pub struct FamilyScan<'a, R: slatedb::DbReadOps + ?Sized> {
     db: &'a R,
+    tables: TableStarts,
     opts: slatedb::config::ScanOptions,
     iter: slatedb::DbIterator,
     fam: Vec<u8>,
@@ -535,25 +562,19 @@ pub struct FamilyScan<'a, R: slatedb::DbReadOps + ?Sized> {
 
 impl<'a, R: slatedb::DbReadOps + Sync + ?Sized> FamilyScan<'a, R> {
     /// `start` is a full slot-major key, inclusive; None starts at slot 0.
-    /// Over a `Db`, each jump reads the DB as it is then; over a snapshot,
-    /// the whole scan reads one state.
+    /// `tables` is of the DB that `db` reads ([`TableStarts::of`]). Over a
+    /// `Db`, a new scan reads the DB as it is then; over a snapshot, the
+    /// whole scan reads one state.
     pub async fn new(
         db: &'a R,
+        tables: TableStarts,
         fam: &[u8],
         start: Option<Vec<u8>>,
         opts: &slatedb::config::ScanOptions,
     ) -> Result<FamilyScan<'a, R>, slatedb::Error> {
         let lo = start.unwrap_or_else(|| slot_family(0, fam));
-        let iter = Self::scan_from(db, lo, opts).await?;
-        Ok(FamilyScan { db, opts: opts.clone(), iter, fam: fam.to_vec() })
-    }
-
-    async fn scan_from(
-        db: &R,
-        lo: Vec<u8>,
-        opts: &slatedb::config::ScanOptions,
-    ) -> Result<slatedb::DbIterator, slatedb::Error> {
-        db.scan_with_options(lo..vec![SLOT_TAG + 1], opts).await
+        let iter = db.scan_with_options(lo..vec![SLOT_TAG + 1], opts).await?;
+        Ok(FamilyScan { db, tables, opts: opts.clone(), iter, fam: fam.to_vec() })
     }
 
     pub async fn next(&mut self) -> Result<Option<slatedb::KeyValue>, slatedb::Error> {
@@ -572,7 +593,11 @@ impl<'a, R: slatedb::DbReadOps + Sync + ?Sized> FamilyScan<'a, R> {
             } else {
                 slot_family(slot + 1, &self.fam)
             };
-            self.iter = Self::scan_from(self.db, target, &self.opts).await?;
+            if self.tables.between(&kv.key, &target) > self.tables.runs {
+                self.iter = self.db.scan_with_options(target..vec![SLOT_TAG + 1], &self.opts).await?;
+            } else {
+                self.iter.seek(target).await?;
+            }
         }
     }
 }

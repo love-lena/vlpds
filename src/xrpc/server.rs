@@ -208,9 +208,10 @@ pub(super) async fn scan_private_routing_in(
     let fam = [state::PRIVATE_FAMILY, routing_prefix.as_bytes()].concat();
     let mut out = Vec::new();
     for p in parts {
-        let mut iter = state::FamilyScan::new(p.db.as_ref(), &fam, None, &Default::default())
-            .await
-            .map_err(XrpcError::from_err)?;
+        let mut iter =
+            state::FamilyScan::new(p.db.as_ref(), state::TableStarts::of(&p.db), &fam, None, &Default::default())
+                .await
+                .map_err(XrpcError::from_err)?;
         while let Some(kv) = iter.next().await.map_err(XrpcError::from_err)? {
             let rest = String::from_utf8_lossy(&vlsync_store::keys::key_body(&kv.key)[state::PRIVATE_FAMILY.len()..])
                 .to_string();

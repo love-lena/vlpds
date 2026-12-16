@@ -616,9 +616,15 @@ pub(super) async fn search_accounts_local(
         if out.len() >= limit {
             break;
         }
-        let mut iter = state::FamilyScan::new(p.db.as_ref(), state::ACCOUNT_FAMILY, start.clone(), &Default::default())
-            .await
-            .map_err(XrpcError::from_err)?;
+        let mut iter = state::FamilyScan::new(
+            p.db.as_ref(),
+            state::TableStarts::of(&p.db),
+            state::ACCOUNT_FAMILY,
+            start.clone(),
+            &Default::default(),
+        )
+        .await
+        .map_err(XrpcError::from_err)?;
         while out.len() < limit {
             let Some(kv) = iter.next().await.map_err(XrpcError::from_err)? else { break };
             let Ok(a) = serde_json::from_slice::<Account>(&kv.value) else { continue };
@@ -1509,9 +1515,15 @@ fn scan_set(app: &App, only: &Option<Vec<vlsync_store::slots::ShardId>>) -> (Vec
 async fn accounts_of(parts: &[Arc<Partition>]) -> XResult<Vec<Account>> {
     let mut out = Vec::new();
     for p in parts {
-        let mut it = state::FamilyScan::new(p.db.as_ref(), state::ACCOUNT_FAMILY, None, &Default::default())
-            .await
-            .map_err(XrpcError::from_err)?;
+        let mut it = state::FamilyScan::new(
+            p.db.as_ref(),
+            state::TableStarts::of(&p.db),
+            state::ACCOUNT_FAMILY,
+            None,
+            &Default::default(),
+        )
+        .await
+        .map_err(XrpcError::from_err)?;
         while let Some(kv) = it.next().await.map_err(XrpcError::from_err)? {
             out.push(serde_json::from_slice(&kv.value).map_err(XrpcError::from_err)?);
         }

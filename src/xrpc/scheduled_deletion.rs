@@ -75,7 +75,9 @@ pub async fn sweep(app: &App, now: DateTime<Utc>, max: usize) -> Swept {
     let mut scan_failed = false;
     for p in app.partitions.owned() {
         let scan = async {
-            let mut it = state::FamilyScan::new(p.db.as_ref(), fam, None, &Default::default()).await?;
+            let mut it =
+                state::FamilyScan::new(p.db.as_ref(), state::TableStarts::of(&p.db), fam, None, &Default::default())
+                    .await?;
             while let Some(kv) = it.next().await? {
                 found.push(String::from_utf8_lossy(&vlsync_store::keys::key_body(&kv.key)[fam.len()..]).into_owned());
             }

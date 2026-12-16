@@ -2386,7 +2386,15 @@ mod clone_tests {
         let scan = |fam: &'static [u8], start: Option<Vec<u8>>| {
             let db = &db;
             async move {
-                let mut it = crate::state::FamilyScan::new(db, fam, start, &Default::default()).await.unwrap();
+                let mut it = crate::state::FamilyScan::new(
+                    db,
+                    crate::state::TableStarts::of(db),
+                    fam,
+                    start,
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
                 let mut out = Vec::new();
                 while let Some(kv) = it.next().await.unwrap() {
                     out.push(String::from_utf8_lossy(vlsync_store::keys::key_body(&kv.key)).into_owned());

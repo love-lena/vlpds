@@ -953,13 +953,27 @@ async fn list_repos_into(app: &App, pos: RepoPos, limit: usize, repos: &mut Vec<
             ),
         };
         let snap = p.db.snapshot().map_err(XrpcError::from_err)?;
-        let opts = slatedb::config::ScanOptions { read_ahead_bytes: 1 << 20, max_fetch_tasks: 2, ..Default::default() };
-        let mut heads = state::FamilyScan::new(snap.as_ref(), state::HEAD_FAMILY, Some(h_lo), &opts)
-            .await
-            .map_err(XrpcError::from_err)?;
-        let mut accts = state::FamilyScan::new(snap.as_ref(), state::ACCOUNT_FAMILY, Some(a_lo), &opts)
-            .await
-            .map_err(XrpcError::from_err)?;
+        // cached: a jump past a large repo reads a block of each sorted run,
+        // and the next page (or the next health check) makes the same jumps
+        let opts = slatedb::config::ScanOptions {
+            read_ahead_bytes: 1 << 20,
+            max_fetch_tasks: 2,
+            cache_blocks: true,
+            ..Default::default()
+        };
+        let mut heads =
+            state::FamilyScan::new(snap.as_ref(), state::TableStarts::of(&p.db), state::HEAD_FAMILY, Some(h_lo), &opts)
+                .await
+                .map_err(XrpcError::from_err)?;
+        let mut accts = state::FamilyScan::new(
+            snap.as_ref(),
+            state::TableStarts::of(&p.db),
+            state::ACCOUNT_FAMILY,
+            Some(a_lo),
+            &opts,
+        )
+        .await
+        .map_err(XrpcError::from_err)?;
         let mut acct_peek: Option<slatedb::KeyValue> = None;
         let mut acct_done = false;
         while repos.len() < limit {
@@ -1118,9 +1132,10 @@ pub(super) async fn list_repos_by_collection_local(
     for p in owned {
         let (fam, start) = (fam.clone(), start.clone());
         scans.push(async move {
-            let mut iter = state::FamilyScan::new(p.db.as_ref(), &fam, start, &Default::default())
-                .await
-                .map_err(XrpcError::from_err)?;
+            let mut iter =
+                state::FamilyScan::new(p.db.as_ref(), state::TableStarts::of(&p.db), &fam, start, &Default::default())
+                    .await
+                    .map_err(XrpcError::from_err)?;
             let mut dids = Vec::new();
             while dids.len() < limit {
                 let Some(kv) = iter.next().await.map_err(XrpcError::from_err)? else {

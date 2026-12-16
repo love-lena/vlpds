@@ -467,7 +467,7 @@ impl ShardTotals {
         }
         let snap = db.snapshot()?;
         let opts = slatedb::config::ScanOptions { read_ahead_bytes: 1 << 20, max_fetch_tasks: 2, ..Default::default() };
-        let mut scan = state::FamilyScan::new(snap.as_ref(), FAMILY, None, &opts).await?;
+        let mut scan = state::FamilyScan::new(snap.as_ref(), state::TableStarts::of(db), FAMILY, None, &opts).await?;
         let mut out: Vec<SlotRows> = Vec::new();
         let mut stale = BTreeSet::new();
         while let Some(kv) = scan.next().await? {
@@ -493,7 +493,9 @@ impl ShardTotals {
         }
         let started = std::time::Instant::now();
         let mut seeds: HashMap<u16, Totals> = stale.iter().map(|s| (*s, Totals::default())).collect();
-        let mut accts = state::FamilyScan::new(snap.as_ref(), state::ACCOUNT_FAMILY, None, &opts).await?;
+        let mut accts =
+            state::FamilyScan::new(snap.as_ref(), state::TableStarts::of(db), state::ACCOUNT_FAMILY, None, &opts)
+                .await?;
         while let Some(kv) = accts.next().await? {
             let Some(seed) = vlsync_store::keys::key_slot(&kv.key).and_then(|s| seeds.get_mut(&s)) else { continue };
             let Ok(a) = serde_json::from_slice::<Row>(&kv.value) else { continue };

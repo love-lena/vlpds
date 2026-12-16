@@ -55,6 +55,53 @@ async fn settle(db: &slatedb::Db) {
     }
 }
 
+/// Every repo is listed once, in small pages and in one, when a repo whose
+/// rows fill several tables of each sorted run sits among them, and the
+/// page does not pay a store read per table of that repo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_passes_a_big_repo() {
+    let s = TestServer::spawn_lone(|c| c.memory_store = Some(Arc::new(throttled_store(25)))).await;
+    let repos = 40u64;
+    let shard_of = |did: &str| s.app.partitions.layout().shard_of_slot(vlsync_store::slots::slot_of(did));
+    let mut want = std::collections::BTreeSet::new();
+    for i in 0..=repos {
+        let did = state::bulk_did(i);
+        write_repo(&s.app.partitions.get(shard_of(&did)).unwrap().db, &did, i).await;
+        want.insert(did);
+    }
+    let big = state::bulk_did(repos);
+    let p = s.app.partitions.get(shard_of(&big)).unwrap();
+    write_records(&p.db, &big, 300_000, 400).await;
+    settle(&p.db).await;
+    let tables: usize = p.db.manifest().compacted().iter().map(|r| r.sst_views().len()).sum();
+    assert!(tables >= 6, "the big repo should span several tables, not {tables}");
+    let mut got = std::collections::BTreeSet::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut q = vec![("limit", "7")];
+        if let Some(c) = &cursor {
+            q.push(("cursor", c));
+        }
+        let r = s.xrpc.get("com.atproto.sync.listRepos", &q, &Auth::None).await.ok();
+        for repo in r["repos"].as_array().unwrap() {
+            assert!(got.insert(repo["did"].as_str().unwrap().to_string()), "{} listed twice", repo["did"]);
+        }
+        match r["cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_string()),
+            None => break,
+        }
+    }
+    assert_eq!(got, want);
+    // a seek past the big repo's tables took 25 ms a table, twice a page
+    let mut best = Duration::MAX;
+    for _ in 0..3 {
+        let (n, el) = timed_page(&s, "1000").await;
+        assert_eq!(n, want.len());
+        best = best.min(el);
+    }
+    assert!(best < Duration::from_millis(200), "a page took {best:.1?} beside {tables} tables");
+}
+
 async fn timed_page(s: &TestServer, limit: &str) -> (usize, Duration) {
     let t = Instant::now();
     let r = s.xrpc.get("com.atproto.sync.listRepos", &[("limit", limit)], &Auth::None).await.ok();

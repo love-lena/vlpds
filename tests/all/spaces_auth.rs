@@ -422,7 +422,15 @@ async fn space_keys(s: &TestServer, did: &str) -> Vec<String> {
     let p = s.app.partition(did).ok().expect("local partition");
     let mut out = Vec::new();
     for fam in vlpds::state::SPACE_FAMILIES {
-        let mut scan = vlpds::state::FamilyScan::new(p.db.as_ref(), fam, None, &Default::default()).await.unwrap();
+        let mut scan = vlpds::state::FamilyScan::new(
+            p.db.as_ref(),
+            vlpds::state::TableStarts::of(&p.db),
+            fam,
+            None,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
         while let Some(kv) = scan.next().await.unwrap() {
             // an sL key names other authorities' DIDs in its URIs
             if fam == vlpds::state::SPACE_LIST_FAMILY {

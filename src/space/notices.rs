@@ -190,7 +190,9 @@ pub async fn retry_due(app: &App, now: u64) -> anyhow::Result<usize> {
     let mut settled = 0;
     for p in app.partitions.owned() {
         let opts = slatedb::config::ScanOptions::default();
-        let mut scan = state::FamilyScan::new(&*p.db, state::SPACE_NOTICE_FAMILY, None, &opts).await?;
+        let mut scan =
+            state::FamilyScan::new(&*p.db, state::TableStarts::of(&p.db), state::SPACE_NOTICE_FAMILY, None, &opts)
+                .await?;
         let (mut due, mut legacy) = (Vec::new(), Vec::new());
         while let Some(kv) = scan.next().await? {
             let Some((authority, sid)) = super::rows::did_sid_head(&kv.key) else { continue };
@@ -209,7 +211,9 @@ pub async fn retry_due(app: &App, now: u64) -> anyhow::Result<usize> {
             }
         }
         drop(scan);
-        let mut scan = state::FamilyScan::new(&*p.db, state::SPACE_DELETED_FAMILY, None, &opts).await?;
+        let mut scan =
+            state::FamilyScan::new(&*p.db, state::TableStarts::of(&p.db), state::SPACE_DELETED_FAMILY, None, &opts)
+                .await?;
         while let Some(kv) = scan.next().await? {
             if serde_json::from_slice::<LegacyRow>(&kv.value).map_or(true, |r| r.expires <= now) {
                 legacy.push(kv.key.clone());
