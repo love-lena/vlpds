@@ -151,6 +151,44 @@ They start closed, except a group with a warning (full access, private messages,
 every space), which starts open. A permission set keeps one checkbox, since it's granted or refused
 whole. "Show requested scopes" at the bottom shows the raw scope string.
 
+## Registered clients and service accounts
+
+A client is normally known by the metadata document at its `client_id` URL, which the server fetches
+over https from a public address. A server that only a private network reaches has clients that no such
+fetch can find. `--oauth-client` (`VLPDS_OAUTH_CLIENTS`) hands the server a client's metadata document
+directly, as JSON. The document is used as given and nothing is fetched for it, so the keys of a
+confidential client go in `jwks`, and `jwks_uri` is refused. Repeat the flag for more clients, or give a
+JSON array, up to 64. A document the server could not honour stops it at startup, with the client named.
+
+A registered client goes through the same flow as any other, with the same checks on its redirect URIs,
+scopes and keys. Its `client_id` is still a URL, but nothing has to answer there.
+
+A registered client with `"vlpds_account": "<handle or DID>"` belongs to a service: a program that acts
+as one account with no person to sign in. It gets the `client_credentials` grant and no other.
+
+```json
+{
+  "client_id": "https://apps.example.internal/oauth-client-metadata.json",
+  "vlpds_account": "apps.example.internal",
+  "grant_types": ["client_credentials"],
+  "token_endpoint_auth_method": "private_key_jwt",
+  "token_endpoint_auth_signing_alg": "ES256",
+  "dpop_bound_access_tokens": true,
+  "scope": "atproto repo:com.example.app",
+  "jwks": {"keys": [{"kty": "EC", "crv": "P-256", "kid": "k1", "x": "...", "y": "..."}]}
+}
+```
+
+The service posts `grant_type=client_credentials` to `/oauth/token` with its `private_key_jwt` assertion
+and a DPoP proof, and gets an access token for that account, bound to the proof's key. It may ask for
+fewer scopes than it registered, never more. There is no refresh token: the service asks again when the
+token runs out (15 min). Each grant is a session of its own, listed and revocable like any other, and
+removed once its token has expired. The account has to exist and be active when the grant is made. A
+client that was only fetched, or one registered without `vlpds_account`, is refused this grant, so the
+way to an account's tokens is the key the operator registered and nothing else.
+
+The authorization server metadata lists `client_credentials` only while a service client is registered.
+
 ## Second factors
 
 ```diagram

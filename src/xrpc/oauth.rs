@@ -10,8 +10,8 @@ use crate::oauth::scopes::{is_atproto_did, is_atproto_oauth_scope};
 use crate::oauth::store::{self, AuthParams, Device, DeviceAccount, RequestData, Session};
 use crate::oauth::util::{self as ou, now_secs};
 use crate::oauth::{
-    lexicon, rollup, ui, OAuthError, ACCESS_TOKEN_TTL, AUTHENTICATION_MAX_AGE, AUTHORIZATION_INACTIVITY_TIMEOUT,
-    PAR_EXPIRES_IN,
+    lexicon, registered, rollup, ui, OAuthError, ACCESS_TOKEN_TTL, AUTHENTICATION_MAX_AGE,
+    AUTHORIZATION_INACTIVITY_TIMEOUT, PAR_EXPIRES_IN,
 };
 use axum::http::request::Parts;
 use axum::http::{HeaderName, HeaderValue};
@@ -20,6 +20,8 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 pub use crate::oauth::ScopeSet;
+
+mod service;
 
 const DEVICE_COOKIE: &str = "vlpds-device";
 const PENDING_2FA_TTL: i64 = 5 * 60;
@@ -97,6 +99,14 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/xrpc/vlpds.oauth.revokeSession", post(xrpc_revoke_session))
 }
 
+/// A client by id: one the operator registered, else the id's own document.
+pub(crate) async fn client_for(app: &App, client_id: &str) -> Result<Arc<Client>, OAuthError> {
+    if let Some(r) = app.config.registered_clients.get(client_id) {
+        return Ok(r.client.clone());
+    }
+    client::get_client(client_id, app.config.dev_mode, &app.public_url).await
+}
+
 /// Handle, DID or email to DID; global lookups, so any node can resolve.
 pub async fn resolve_identifier(app: &App, ident: &str) -> Option<String> {
     let ident = ident.trim().trim_start_matches('@').to_ascii_lowercase();
@@ -160,6 +170,8 @@ pub async fn route_key(app: &App, path: &str, query: Option<&str>, headers: &Hea
             match p.get("grant_type").map(String::as_str) {
                 Some("authorization_code") => store::code_request_id(p.get("code")?).map(|id| store::req_routing(&id)),
                 Some("refresh_token") => store::parse_refresh_token(p.get("refresh_token")?).map(|r| r.did),
+                // a service's client: the account it is tied to
+                Some(registered::SERVICE_GRANT) => service::routing(app, p.get("client_id")?).await,
                 _ => None,
             }
         }
@@ -256,6 +268,9 @@ async fn authorization_server_metadata(State(app): AppState) -> Response {
     let mut grant_types = vec!["authorization_code", "refresh_token"];
     if !app.config.token_exchange_providers.is_empty() {
         grant_types.push(client::TOKEN_EXCHANGE);
+    }
+    if registered::has_service(&app.config.registered_clients) {
+        grant_types.push(registered::SERVICE_GRANT);
     }
     let mut r = Json(json!({
         "issuer": iss,
@@ -405,7 +420,7 @@ async fn par_inner(app: &App, headers: &HeaderMap, body: &[u8]) -> Result<J, OAu
     let p = parse_params(headers, body)?;
     let proof = check_as_dpop(app, headers, "/oauth/par").await?;
     let creds = ClientCredentials::from_params(&p)?;
-    let client = client::get_client(&creds.client_id, app.config.dev_mode, &app.public_url).await?;
+    let client = client_for(app, &creds.client_id).await?;
     let (client_auth, assertion) = client.authenticate(&creds, &issuer(app))?;
     if let Some(r) = &assertion {
         claim(app, r, OAuthError::invalid_client("client assertion replayed")).await?;
@@ -893,7 +908,7 @@ async fn load_flow(
     req.device_id = Some(device.id.clone());
     req.expires_at = now + AUTHORIZATION_INACTIVITY_TIMEOUT;
     store::put_request(app, &id, Some(&req)).await?;
-    let client = client::get_client(&req.client_id, app.config.dev_mode, &app.public_url)
+    let client = client_for(app, &req.client_id)
         .await
         .map_err(|e| FlowError::Redirect(Box::new(req.params.clone()), "invalid_client", e.description))?;
     Ok(Flow { id, uri: uri.to_string(), req, client, device, new_cookie })
@@ -1993,14 +2008,17 @@ async fn token_inner(
     let p = parse_params(headers, body)?;
     let proof = check_as_dpop(app, headers, "/oauth/token").await?;
     let creds = ClientCredentials::from_params(&p)?;
-    let client = client::get_client(&creds.client_id, app.config.dev_mode, &app.public_url).await?;
+    let client = client_for(app, &creds.client_id).await?;
     let (client_auth, assertion) = client.authenticate(&creds, &issuer(app))?;
     if let Some(r) = &assertion {
         claim(app, r, OAuthError::invalid_client("client assertion replayed")).await?;
     }
     let grant_type = p.get("grant_type").map(String::as_str).unwrap_or("");
     if !client.grant_types.iter().any(|g| g == grant_type)
-        && matches!(grant_type, "authorization_code" | "refresh_token" | client::TOKEN_EXCHANGE)
+        && matches!(
+            grant_type,
+            "authorization_code" | "refresh_token" | client::TOKEN_EXCHANGE | registered::SERVICE_GRANT
+        )
     {
         return Err(OAuthError::unauthorized_client(&format!(
             "This client is not allowed to use the \"{grant_type}\" grant type"
@@ -2013,6 +2031,7 @@ async fn token_inner(
             let from = Caller { addr, user_agent: super::signin::user_agent(headers) };
             exchange_grant(app, &client, client_auth, &p, &proof, from).await
         }
+        registered::SERVICE_GRANT => service::grant(app, &client, client_auth, &p, &proof, ip).await,
         "" => Err(OAuthError::invalid_request("Missing \"grant_type\"")),
         g => Err(OAuthError::unsupported_grant_type(&format!("Unsupported grant_type \"{g}\""))),
     }
@@ -2332,7 +2351,7 @@ async fn revoke_inner(app: &App, headers: &HeaderMap, body: &[u8]) -> Result<(),
     let tok =
         p.get("token").filter(|t| !t.is_empty()).ok_or_else(|| OAuthError::invalid_request("Missing \"token\""))?;
     let creds = ClientCredentials::from_params(&p)?;
-    let client = client::get_client(&creds.client_id, app.config.dev_mode, &app.public_url).await?;
+    let client = client_for(app, &creds.client_id).await?;
     if let (_, Some(r)) = client.authenticate(&creds, &issuer(app))? {
         claim(app, &r, OAuthError::invalid_client("client assertion replayed")).await?;
     }

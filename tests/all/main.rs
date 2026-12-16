@@ -111,6 +111,7 @@ mod moderation_console;
 mod move_warm;
 mod mst_lazy;
 mod oauth;
+mod oauth_registered;
 mod oauth_replay_durable;
 mod objstore_pressure;
 mod ops_metrics;
