@@ -344,8 +344,64 @@ signed-in owner, and the email stored with an identity is just a label.
 
 A machine with no browser can't walk the sign-in flow. Where its owner has already signed in to
 something else with the same provider (a development box started from a portal, say), that
-something holds an access token of the owner's, and the machine can trade it here for an **app
-password**:
+something holds an access token of the owner's, and the machine can exchange it here for an
+**OAuth session**: the token-exchange grant ([RFC 8693](https://www.rfc-editor.org/rfc/rfc8693))
+at the token endpoint.
+
+```
+POST /oauth/token
+DPoP: <a proof signed with a P-256 key the machine made>
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=urn:ietf:params:oauth:grant-type:token-exchange
+&client_id=https://pds.example.com/oauth/machine-client-metadata.json
+&subject_token=<the owner's access token>
+&subject_token_type=urn:ietf:params:oauth:token-type:access_token
+&subject_issuer=okta
+
+{"access_token": "…", "token_type": "DPoP", "expires_in": 900, "refresh_token": "…",
+ "scope": "atproto transition:generic", "sub": "did:plc:…",
+ "issued_token_type": "urn:ietf:params:oauth:token-type:access_token", "account_created": false}
+```
+
+It is an ordinary OAuth session from there on. Every call carries `Authorization: DPoP <access
+token>` and a fresh proof signed with the same key, so a token copied off the machine is no use
+without the key. The access token lasts 15 minutes; `grant_type=refresh_token` gets the next
+one and a new refresh token, and an old refresh token used again ends the session. The session
+is listed on the account page under the client's name and revoked there, or by the machine at
+`/oauth/revoke`.
+
+- `subject_issuer` is the provider's id here (not part of RFC 8693, which leaves naming the
+  issuer to the server).
+- `client_id` is this server's own machine client. Nobody sees a consent page in this grant, so
+  no other client may use it, and the machine client can do nothing else: no authorization
+  request, no redirect.
+- `scope` may ask for less than the client's `atproto transition:generic`, which is what an app
+  password with full access reaches. Default: all of it.
+- The session lasts as a confidential client's does (91 days without a refresh, two years in
+  all), not a public client's 14 days: a machine whose session ran out can't send its owner to
+  a browser.
+- The session ends when the identity that signed it in is unlinked from the account, like a
+  browser session the provider signed in.
+- The DPoP proof's `htu` is this server's public address, also when the machine reaches the
+  server by another one (inside a private network). `issuer` in
+  `/.well-known/oauth-authorization-server` says what it is.
+
+**Off unless named.** Start every node with `--token-exchange-provider <id>` (repeatable, or
+`VLPDS_TOKEN_EXCHANGE_PROVIDERS=a,b`) for each provider whose tokens may be exchanged. The
+grant is listed in `grant_types_supported` only then. A provider that is not named, not
+configured or not enabled is refused, the same way as a bad token (`invalid_grant`).
+
+The token is checked, the account found or made, and a second sign-in step refused exactly as
+for the older trade below, which this replaces: a `502` there is `503
+temporarily_unavailable` here, and every other refusal is `400 invalid_grant` with the reason
+in `error_description`.
+
+### The older trade: an app password
+
+The same token can be traded for an **app password** instead, for a client that can't sign
+DPoP proofs. Prefer the exchange: an app password is a long-lived secret that works from
+anywhere, and it can't reach space data.
 
 ```
 POST /xrpc/vlpds.server.createProviderAppPassword
@@ -382,13 +438,14 @@ does, never by email. If no account has it yet, one is made only where a browser
 need nothing typed: `signup: open`, no invite code owed (`inviteExempt`, or no
 `--invite-required`), and a confirmed address (`trustEmail` and the provider's
 `email_verified`). The handle is taken from the address (`first.last@` gives `first-last`), with
-`-2`, `-3` and so on when that is taken or reserved; send `"handle"` to choose one. Otherwise
-the answer is `403 NoAccount`, and the person signs up in a browser first. `signupsPerDay` and
+`-2`, `-3` and so on when that is taken or reserved; the app-password trade takes `"handle"` to
+choose one. Otherwise the answer is `403 NoAccount` (`invalid_grant` from the exchange), and
+the person signs up in a browser first. `signupsPerDay` and
 the account-creation rate limit count these accounts too.
 
 **What it does not do.** It gives nothing to an account that is deactivated or taken down, and
-it refuses (`401`) an account with a second sign-in step (TOTP, a passkey or email codes): an
-app password would skip that step, so the owner makes one on the account page instead. The
+it refuses (`401`) an account with a second sign-in step (TOTP, a passkey or email codes):
+either answer would skip that step, so the owner signs in on the account page instead. The
 trade is rate limited per address like a sign-in, and is written to the account's sign-in log
 as a provider sign-in.
 

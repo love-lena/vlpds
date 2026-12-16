@@ -118,6 +118,10 @@ pub struct Config {
     /// password (`vlpds.server.createProviderAppPassword`). Empty: the
     /// method refuses everyone.
     pub token_app_password_providers: Vec<String>,
+    /// Sign-in providers (by id) whose access token is exchanged for an
+    /// OAuth session at `/oauth/token` (the token-exchange grant). Empty:
+    /// the grant is not offered.
+    pub token_exchange_providers: Vec<String>,
     /// None: accounts never earn codes.
     pub invite_interval: Option<Duration>,
     /// 0: from account creation.
@@ -339,6 +343,7 @@ impl Default for Config {
             plc: Default::default(),
             invite_required: false,
             token_app_password_providers: Vec::new(),
+            token_exchange_providers: Vec::new(),
             invite_interval: None,
             invite_epoch_ms: 0,
             mod_service_did: None,

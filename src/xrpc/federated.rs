@@ -1356,6 +1356,107 @@ fn handle_try(label: &str, attempt: u32) -> String {
 
 const HANDLE_TRIES: u32 = 8;
 
+/// Whose a sign-in provider's access token is, for a client with no
+/// browser that holds one of its owner's.
+pub(super) struct TokenAccount {
+    pub acct: Account,
+    pub id: crate::federated::oidc::Identity,
+    /// The provider's display name.
+    pub provider: String,
+    /// The credential epoch to sign in under; see [`resolve`].
+    pub epoch: String,
+    /// No account used the identity, and one was made.
+    pub created: bool,
+}
+
+/// The account a provider's access token signs in to, for the providers in
+/// `allowed` only. The provider is asked whether the token is live and
+/// issued to this server's client, then who it is for. With no account yet
+/// and an open signup, one is made, with the handle from the address the
+/// provider vouched for. An account with a second sign-in step is refused:
+/// nobody is there to answer it.
+pub(super) async fn token_account(
+    app: &App,
+    allowed: &[String],
+    provider: &str,
+    token: &str,
+    handle: Option<&str>,
+) -> XResult<TokenAccount> {
+    use crate::ratelimit as rl;
+    rl::check_ip(&[&rl::OAUTH_SIGN_IN_IP], 1)?;
+    let count = |r: &str| crate::metrics::FEDERATED_SIGN_INS.with_label_values(&["token", r]).inc();
+    let refused = || XrpcError::auth("This sign-in is not offered here, or the token was refused");
+    let named = allowed.iter().any(|a| a == provider);
+    let Some(p) = app.federated.providers.get(provider).filter(|_| enabled(app) && named) else {
+        count("refused");
+        return Err(refused());
+    };
+    let provider_error = |what: &str, e: &crate::federated::oidc::OidcError| {
+        tracing::warn!(provider = %p.id, "{what}: {e}");
+        count("provider_error");
+        XrpcError {
+            status: StatusCode::BAD_GATEWAY,
+            error: "ProviderUnavailable".into(),
+            message: "The sign-in provider could not be asked".into(),
+        }
+    };
+    let d = app
+        .federated
+        .oidc
+        .discovery(&p, app.config.dev_mode)
+        .await
+        .map_err(|e| provider_error("sign-in provider unavailable", &e))?;
+    let id = match app.federated.oidc.token_identity(&app.secrets, &p, &d, token.trim(), app.config.dev_mode).await {
+        Ok(id) => id,
+        Err(e) if e.message.starts_with("HTTP 5") || e.message.contains("timed out") => {
+            return Err(provider_error("sign-in provider failed on a token", &e));
+        }
+        Err(e) => {
+            tracing::warn!(provider = %p.id, "access token refused: {e}");
+            count("refused");
+            return Err(refused());
+        }
+    };
+    let (acct, epoch, created) = match resolve(app, &id).await? {
+        Some((acct, epoch)) => (acct, epoch, false),
+        None => {
+            count("unknown_identity");
+            let acct = token_signup(app, &p, &id, handle).await?;
+            let epoch = super::server::auth_epoch(app, &acct.did).await?;
+            (acct, epoch, true)
+        }
+    };
+    if acct.status.is_some() || super::server::is_takendown_account(&acct) {
+        count("refused");
+        return Err(XrpcError::auth("This account is not active"));
+    }
+    // asked of each factor's own switch: the sign-in check would mail a code
+    let second = super::passkeys::has_any(app, &acct.did).await?
+        || crate::totp::enabled_for(app, &acct).await?
+        || super::email2fa::enabled(&acct);
+    if second {
+        count("refused");
+        return Err(XrpcError::auth(SECOND_STEP_REFUSED));
+    }
+    Ok(TokenAccount { acct, id, provider: p.name.clone(), epoch, created })
+}
+
+const SECOND_STEP_REFUSED: &str =
+    "This account has a second sign-in step, which a machine can't answer. Sign in on the account page instead";
+
+/// After [`token_account`] signed a machine in.
+pub(super) async fn token_signed_in(
+    app: &App,
+    t: &TokenAccount,
+    ip: Option<std::net::IpAddr>,
+    user_agent: Option<&str>,
+) {
+    crate::metrics::FEDERATED_SIGN_INS.with_label_values(&["token", "ok"]).inc();
+    note_used(app, &t.acct.did, &t.id.iss, &t.id.sub).await;
+    let ctx = super::signin::Ctx { ip, user_agent, device_id: None };
+    super::signin::record(app, &t.acct, super::signin::Method::Federated(t.provider.clone(), None), None, &ctx).await;
+}
+
 /// A client with no browser (a machine its owner signed in to elsewhere
 /// with the same provider) trades the provider's access token for an app
 /// password on the account that identity signs in to. Only for providers
@@ -1374,73 +1475,16 @@ async fn create_provider_app_password(
     headers: HeaderMap,
     Json(inp): Json<ProviderAppPasswordIn>,
 ) -> XResult<Json<J>> {
-    use crate::ratelimit as rl;
-    rl::check_ip(&[&rl::OAUTH_SIGN_IN_IP], 1)?;
-    let count = |r: &str| crate::metrics::FEDERATED_SIGN_INS.with_label_values(&["token", r]).inc();
-    let refused = || XrpcError::auth("This sign-in is not offered here, or the token was refused");
-    let allowed = app.config.token_app_password_providers.contains(&inp.provider);
-    let Some(p) = app.federated.providers.get(&inp.provider).filter(|_| enabled(&app) && allowed) else {
-        count("refused");
-        return Err(refused());
-    };
     let name = inp.name.trim().to_string();
     if name.is_empty() || name.len() > 64 || name.chars().any(|c| c.is_control()) {
         return Err(super::server::invalid_request("Invalid app password name"));
     }
-    let provider_error = |what: &str, e: &crate::federated::oidc::OidcError| {
-        tracing::warn!(provider = %p.id, "{what}: {e}");
-        count("provider_error");
-        XrpcError {
-            status: StatusCode::BAD_GATEWAY,
-            error: "ProviderUnavailable".into(),
-            message: "The sign-in provider could not be asked".into(),
-        }
-    };
-    let d = app
-        .federated
-        .oidc
-        .discovery(&p, app.config.dev_mode)
-        .await
-        .map_err(|e| provider_error("sign-in provider unavailable", &e))?;
-    let id = match app.federated.oidc.token_identity(&app.secrets, &p, &d, inp.token.trim(), app.config.dev_mode).await
-    {
-        Ok(id) => id,
-        Err(e) if e.message.starts_with("HTTP 5") || e.message.contains("timed out") => {
-            return Err(provider_error("sign-in provider failed on a token", &e));
-        }
-        Err(e) => {
-            tracing::warn!(provider = %p.id, "access token refused: {e}");
-            count("refused");
-            return Err(refused());
-        }
-    };
-    let (acct, created) = match resolve(&app, &id).await? {
-        Some((acct, _)) => (acct, false),
-        None => {
-            count("unknown_identity");
-            (token_signup(&app, &p, &id, inp.handle.as_deref()).await?, true)
-        }
-    };
-    if acct.status.is_some() || super::server::is_takendown_account(&acct) {
-        count("refused");
-        return Err(XrpcError::auth("This account is not active"));
-    }
-    // asked of each factor's own switch: the sign-in check would mail a code
-    let second = super::passkeys::has_any(&app, &acct.did).await?
-        || crate::totp::enabled_for(&app, &acct).await?
-        || super::email2fa::enabled(&acct);
-    if second {
-        count("refused");
-        return Err(XrpcError::auth(
-            "This account has a second sign-in step, so make its app passwords on the account page",
-        ));
-    }
+    let allowed = &app.config.token_app_password_providers;
+    let t = token_account(&app, allowed, &inp.provider, &inp.token, inp.handle.as_deref()).await?;
+    let (acct, created) = (&t.acct, t.created);
     super::server::remove_app_password(&app, &acct.did, &name).await?;
     let made = super::server::put_app_password(&app, &acct.did, &name, false, None).await?;
-    count("ok");
-    note_used(&app, &acct.did, &id.iss, &id.sub).await;
-    let ctx = super::signin::Ctx { ip, user_agent: super::signin::user_agent(&headers), device_id: None };
-    super::signin::record(&app, &acct, super::signin::Method::Federated(p.name.clone(), None), None, &ctx).await;
+    token_signed_in(&app, &t, ip, super::signin::user_agent(&headers)).await;
     Ok(Json(json!({
         "did": acct.did,
         "handle": acct.handle,
