@@ -15,7 +15,8 @@
 //! (accounts from before quotas) is rebuilt once by listing the account's
 //! objects. Updates are serialized per DID on the node ([`lock`]): uploads
 //! and the GC run on the account's owner, so the count is exact unless an
-//! ownership move splits one account's writes across nodes.
+//! ownership move splits one account's writes across nodes. An upload stores
+//! its bytes between its check and its update, outside the lock ([`commit`]).
 
 use super::server::{get_json, pmut, to_json_bytes};
 use super::*;
@@ -171,27 +172,84 @@ pub(super) async fn precheck(app: &App, did: &str, l: &Limits, declared: Option<
     Ok(())
 }
 
+/// Bytes and uploads of an account's uploadBlobs that passed the quota check
+/// and are storing their bytes, by DID. [`commit`] counts them as used, so
+/// uploads running at once can't together pass a quota each of them fits in.
+static PENDING: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<String, (u64, u32)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// One upload's share of [`PENDING`], given back when dropped.
+struct Reserved<'a> {
+    did: &'a str,
+    bytes: u64,
+    uploads: u32,
+}
+
+impl<'a> Reserved<'a> {
+    fn new(did: &'a str, bytes: u64, uploads: u32) -> Self {
+        let mut m = PENDING.lock();
+        let e = m.entry(did.to_string()).or_default();
+        e.0 = e.0.saturating_add(bytes);
+        e.1 = e.1.saturating_add(uploads);
+        Reserved { did, bytes, uploads }
+    }
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        let mut m = PENDING.lock();
+        if let Some(e) = m.get_mut(self.did) {
+            e.0 = e.0.saturating_sub(self.bytes);
+            e.1 = e.1.saturating_sub(self.uploads);
+            if *e == (0, 0) {
+                m.remove(self.did);
+            }
+        }
+    }
+}
+
 /// Checks the quotas for a received blob, runs `write` (which stores its
 /// bytes), then records the stored row and the new usage in one log write.
 /// A CID the account already stores adds no bytes.
+///
+/// The account's lock is held for the check and for the log write, not for
+/// `write`: storing a large blob takes seconds (an S3 copy to its final
+/// key), and the account's other uploads would wait in line behind it.
+/// What the check let through is held in [`PENDING`] meanwhile.
 pub(super) async fn commit<F>(app: &App, did: &str, cid: &str, size: u64, exempt: Exempt, write: F) -> XResult<()>
 where
     F: std::future::Future<Output = XResult<()>>,
 {
-    let _g = lock(did).await;
     let row = format!("{}{cid}", super::blobs::STORED);
-    let (u, l, had) = tokio::try_join!(usage(app, did), limits(app, did), app.get_private(did, &row))?;
-    let (max_bytes, per_day) = effective(app, &l);
-    let mut u = u;
-    if !exempt.daily && per_day > 0 && u.uploads >= per_day {
-        return Err(daily_exceeded(per_day));
-    }
-    let added = if had.is_some() { 0 } else { size };
-    if !exempt.bytes && max_bytes > 0 && added > 0 && u.bytes.saturating_add(added) > max_bytes {
-        return Err(bytes_exceeded(u.bytes, size, max_bytes));
-    }
+    let _reserved = {
+        let _g = lock(did).await;
+        let (u, l, had) = tokio::try_join!(usage(app, did), limits(app, did), app.get_private(did, &row))?;
+        if get_json::<Usage>(app, did, USAGE).await?.is_none() {
+            // The total was just rebuilt from the account's objects. Kept
+            // now, while none of its uploads is storing bytes: rebuilt again
+            // after `write`, it would count this blob, and then add it.
+            app.put_private(did, vec![pmut(did, USAGE, Some(to_json_bytes(&u)))]).await?;
+        }
+        let (max_bytes, per_day) = effective(app, &l);
+        let (pending_bytes, pending_uploads) = PENDING.lock().get(did).copied().unwrap_or_default();
+        if !exempt.daily && per_day > 0 && u.uploads.saturating_add(pending_uploads) >= per_day {
+            return Err(daily_exceeded(per_day));
+        }
+        let added = if had.is_some() { 0 } else { size };
+        let used = u.bytes.saturating_add(pending_bytes);
+        if !exempt.bytes && max_bytes > 0 && added > 0 && used.saturating_add(added) > max_bytes {
+            return Err(bytes_exceeded(used, size, max_bytes));
+        }
+        Reserved::new(did, added, u32::from(!exempt.daily))
+    };
     write.await?;
-    u.bytes = u.bytes.saturating_add(added);
+    let _g = lock(did).await;
+    // read again: the account's other uploads and the GC wrote meanwhile
+    let (mut u, l, had) = tokio::try_join!(usage(app, did), limits(app, did), app.get_private(did, &row))?;
+    let (max_bytes, _) = effective(app, &l);
+    if had.is_none() {
+        u.bytes = u.bytes.saturating_add(size);
+    }
     if !exempt.daily {
         u.uploads += 1;
     }
