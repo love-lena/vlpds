@@ -190,8 +190,8 @@ sure the proxy overwrites the header on every request.
 ### Sign-in through a sign-in provider
 
 If your accounts already sign in with an OpenID Connect provider (Okta, Google Workspace, Entra),
-operators can sign in to the console with it too. The token form gains a "Sign in with" button.
-It goes to the provider and back, and the console opens for an email on your list. Nothing has to
+operators can sign in to the console with it too. A "Sign in with" button takes the token form's
+place. It goes to the provider and back, and the console opens for an email on your list. Nothing has to
 sit in front of vlpds, and it works on every client listener, `--listen` included.
 
 Two flags turn it on, and they come together.
@@ -214,8 +214,11 @@ provider. How it works:
 - The cookie is ambient like a proxy's login, so the same rule applies: a call must come from the
   console's own page, as [Sign-in through a proxy](#sign-in-through-a-proxy) describes. Another
   site, or a link, can't act through your browser.
-- A request with an `Authorization` header is token auth, as ever. Scripts and the CLI use the
-  token.
+- The token no longer opens the console. While the named provider is configured, a request a
+  browser makes with the token (one with a `Sec-Fetch-Site` header) gets a 403
+  `TokenNotForConsole`, and the console shows no token form. Scripts and the CLI use the token
+  as before. That's a matter of which door people use and not a wall: whoever holds the token
+  can still call admin XRPC with `curl`. If the provider is removed, the token form comes back.
 - A signed-in request skips rate limits as the token does, and the audit log records the email
   with `auth: provider`.
 
