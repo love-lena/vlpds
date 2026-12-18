@@ -480,17 +480,95 @@ fn parse_client_id(id: &str, dev_mode: bool) -> Result<ClientIdKind, OAuthError>
     Ok(ClientIdKind::Discoverable(url))
 }
 
-/// From a user-controlled URL: https and public addresses only (outside dev
-/// mode), no redirects, size-capped.
-async fn fetch_json(url: &str, dev_mode: bool, max_bytes: usize) -> Result<J, String> {
-    use futures::StreamExt;
-    let resp = vlatproto::http::guarded(dev_mode)
-        .get(url)?
+/// Origins whose clients this server reads from an address of the
+/// operator's (`--oauth-client-origin`): each a public origin, as a client
+/// id spells it, and the base the same paths are fetched from.
+///
+/// A client is otherwise fetched from its id over https from a public
+/// address. A host that only a private network reaches, and that serves
+/// many clients which come and go (one per app it hosts), can be neither
+/// fetched that way nor registered one by one at startup. The operator
+/// names it here, and so vouches for every document under it.
+#[derive(Clone, Debug, Default)]
+pub struct Origins(Vec<(String, String)>);
+
+pub const MAX_ORIGINS: usize = 8;
+
+impl Origins {
+    /// Each value is `<public origin>=<private base>`:
+    /// `https://apps.example=http://apps.internal:8080`.
+    pub fn parse(values: &[String]) -> Result<Origins, String> {
+        let bad = |v: &str, why: &str| format!("--oauth-client-origin \"{v}\": {why}");
+        let bare = |u: &reqwest::Url| {
+            u.username().is_empty()
+                && u.password().is_none()
+                && u.path() == "/"
+                && u.query().is_none()
+                && u.fragment().is_none()
+        };
+        let mut out = Vec::new();
+        for v in values.iter().map(|v| v.trim()).filter(|v| !v.is_empty()) {
+            let (public, private) =
+                v.split_once('=').ok_or_else(|| bad(v, "expected <public origin>=<private base>"))?;
+            let p = reqwest::Url::parse(public).map_err(|_| bad(v, "the public origin is not a URL"))?;
+            if p.scheme() != "https" || !bare(&p) {
+                return Err(bad(v, "the public origin is https://<host>, with nothing after the host"));
+            }
+            let q = reqwest::Url::parse(private).map_err(|_| bad(v, "the private base is not a URL"))?;
+            if !matches!(q.scheme(), "http" | "https") || !bare(&q) {
+                return Err(bad(v, "the private base is http(s)://<host>[:port], with nothing after it"));
+            }
+            let public = p.origin().ascii_serialization();
+            if out.iter().any(|(have, _): &(String, String)| *have == public) {
+                return Err(bad(v, "the public origin is given twice"));
+            }
+            out.push((public, q.origin().ascii_serialization()));
+        }
+        if out.len() > MAX_ORIGINS {
+            return Err(format!("--oauth-client-origin: at most {MAX_ORIGINS} origins"));
+        }
+        Ok(Origins(out))
+    }
+
+    /// Where `url` is fetched from, if it is under one of the origins: the
+    /// same path and query at the private base.
+    fn private(&self, url: &reqwest::Url) -> Option<String> {
+        let origin = url.origin().ascii_serialization();
+        let (_, base) = self.0.iter().find(|(public, _)| *public == origin)?;
+        Some(format!("{base}{}{}", url.path(), url.query().map(|q| format!("?{q}")).unwrap_or_default()))
+    }
+}
+
+/// A client's document or its keys: from the operator's own address where
+/// the URL is under one of `origins`, otherwise from the URL itself, which a
+/// user controls, so over https from a public address only (outside dev
+/// mode). Either way no redirects, and size-capped.
+async fn fetch_json(url: &str, dev_mode: bool, max_bytes: usize, origins: &Origins) -> Result<J, String> {
+    let at = reqwest::Url::parse(url).ok().and_then(|u| origins.private(&u));
+    let request = match &at {
+        Some(private) => {
+            static PRIVATE: LazyLock<reqwest::Client> = LazyLock::new(|| {
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .no_proxy()
+                    .build()
+                    .expect("a plain HTTP client")
+            });
+            PRIVATE.get(private)
+        }
+        None => vlatproto::http::guarded(dev_mode).get(url)?,
+    };
+    let resp = request
         .header("accept", "application/json")
         .timeout(FETCH_TIMEOUT)
         .send()
         .await
         .map_err(|e| format!("fetch failed: {e}"))?;
+    read_json(resp, max_bytes).await
+}
+
+async fn read_json(resp: reqwest::Response, max_bytes: usize) -> Result<J, String> {
+    use futures::StreamExt;
     if resp.status() != reqwest::StatusCode::OK {
         return Err(format!("unexpected HTTP status {}", resp.status().as_u16()));
     }
@@ -653,12 +731,14 @@ pub const JWKS_FETCH_FAILED: &str = "Unable to obtain jwks from";
 
 /// `public_url`: this server's, so its own UI's client is built here
 /// rather than fetched from itself. `spaces`: whether it runs Spaces, which
-/// widens what its machines' client may ask for.
+/// widens what its machines' client may ask for. `origins`: where the
+/// documents of clients under an origin the operator named are read from.
 pub async fn get_client(
     client_id: &str,
     dev_mode: bool,
     public_url: &str,
     spaces: bool,
+    origins: &Origins,
 ) -> Result<Arc<Client>, OAuthError> {
     if let Some(c) = CLIENTS.get(client_id) {
         return Ok(c);
@@ -669,7 +749,7 @@ pub async fn get_client(
         parse_client_id(client_id, dev_mode)?;
         validate_metadata(client_id, first_party_metadata(public_url), false, dev_mode)?
     } else {
-        load_client(client_id, dev_mode).await?
+        load_client(client_id, dev_mode, origins).await?
     });
     if !client.loopback {
         CLIENTS.put(client_id, client.clone());
@@ -677,7 +757,7 @@ pub async fn get_client(
     Ok(client)
 }
 
-async fn load_client(client_id: &str, dev_mode: bool) -> Result<Client, OAuthError> {
+async fn load_client(client_id: &str, dev_mode: bool, origins: &Origins) -> Result<Client, OAuthError> {
     let (metadata, loopback) = match parse_client_id(client_id, dev_mode)? {
         ClientIdKind::Loopback { scope, redirect_uris } => (
             json!({
@@ -693,7 +773,7 @@ async fn load_client(client_id: &str, dev_mode: bool) -> Result<Client, OAuthErr
             true,
         ),
         ClientIdKind::Discoverable(url) => {
-            let md = fetch_json(url.as_str(), dev_mode, METADATA_MAX_BYTES).await.map_err(|e| {
+            let md = fetch_json(url.as_str(), dev_mode, METADATA_MAX_BYTES, origins).await.map_err(|e| {
                 OAuthError::invalid_client_metadata(&format!(
                     "Unable to obtain client metadata for \"{client_id}\": {e}"
                 ))
@@ -703,7 +783,7 @@ async fn load_client(client_id: &str, dev_mode: bool) -> Result<Client, OAuthErr
     };
     let mut client = validate_metadata(client_id, metadata, loopback, dev_mode)?;
     if let Some(uri) = client.metadata.get("jwks_uri").and_then(|v| v.as_str()) {
-        let jwks = fetch_json(uri, dev_mode, METADATA_MAX_BYTES).await.map_err(|e| {
+        let jwks = fetch_json(uri, dev_mode, METADATA_MAX_BYTES, origins).await.map_err(|e| {
             OAuthError::invalid_client_metadata(&format!("{JWKS_FETCH_FAILED} \"{uri}\" for \"{client_id}\": {e}"))
         })?;
         client.jwks = parse_jwks(&jwks)?;
@@ -1216,5 +1296,110 @@ mod tests {
         let until = r.unwrap().until;
         assert!(until <= now + CLIENT_ASSERTION_MAX_AGE + CLOCK_TOLERANCE + 1, "claim until {until}, now {now}");
         assert!(until >= now + CLIENT_ASSERTION_MAX_AGE, "claimed for its whole acceptance window");
+    }
+
+    #[test]
+    fn client_origins_parse() {
+        let parse = |v: &[&str]| Origins::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let o = parse(&["https://Apps.Example=http://apps.internal:8080", " ", "https://b.example=https://10.0.0.1"])
+            .unwrap();
+        let at = |u: &str| o.private(&reqwest::Url::parse(u).unwrap());
+        assert_eq!(
+            at("https://apps.example/apps/notes/client.json?v=1").as_deref(),
+            Some("http://apps.internal:8080/apps/notes/client.json?v=1")
+        );
+        assert_eq!(at("https://b.example/x").as_deref(), Some("https://10.0.0.1/x"));
+        // Another host, port or scheme is another origin.
+        for other in ["https://apps.example.evil/x", "https://apps.example:8443/x", "http://apps.example/x"] {
+            assert_eq!(at(other), None, "{other}");
+        }
+        for bad in [
+            "https://apps.example",
+            "http://apps.example=http://a.internal",
+            "https://apps.example/apps=http://a.internal",
+            "https://u@apps.example=http://a.internal",
+            "https://apps.example=http://a.internal/base",
+            "https://apps.example=file:///etc",
+            "https://apps.example=",
+        ] {
+            assert!(parse(&[bad]).is_err(), "{bad}");
+        }
+        assert!(parse(&["https://a.example=http://x", "https://A.example=http://y"]).is_err());
+        let many: Vec<String> = (0..=MAX_ORIGINS).map(|i| format!("https://a{i}.example=http://x")).collect();
+        assert!(Origins::parse(&many).is_err());
+    }
+
+    /// A local server for `router`, and its base address.
+    async fn serve(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    fn public_client(id: &str, origin: &str) -> J {
+        json!({
+            "client_id": id,
+            "application_type": "web",
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "redirect_uris": [format!("{origin}/apps/notes/callback")],
+            "scope": "atproto",
+            "token_endpoint_auth_method": "none",
+            "dpop_bound_access_tokens": true,
+        })
+    }
+
+    /// A client under a named origin is read from the private base, at the
+    /// id's own path, and held to the same checks as a fetched one.
+    #[tokio::test]
+    async fn a_client_under_a_named_origin_is_read_from_the_private_base() {
+        use axum::routing::get;
+        let origin = "https://apps-named.example.com";
+        let good = format!("{origin}/apps/notes/client.json");
+        let other = format!("{origin}/apps/other/client.json");
+        let doc = public_client(&good, origin);
+        let base = serve(
+            axum::Router::new()
+                .route("/apps/notes/client.json", get(move || async move { axum::Json(doc) }))
+                // A document that names another client's id.
+                .route("/apps/other/client.json", {
+                    let doc = public_client(&good, origin);
+                    get(move || async move { axum::Json(doc) })
+                })
+                .route(
+                    "/apps/moved/client.json",
+                    get(|| async { axum::response::Redirect::to("/apps/notes/client.json") }),
+                ),
+        )
+        .await;
+        let origins = Origins::parse(&[format!("{origin}={base}")]).unwrap();
+
+        let c = get_client(&good, false, "https://pds.example", false, &origins).await.unwrap();
+        assert!(c.allows_redirect_uri(&format!("{origin}/apps/notes/callback")));
+        assert!(!c.is_confidential());
+
+        assert!(get_client(&other, false, "https://pds.example", false, &origins).await.is_err());
+        let moved = format!("{origin}/apps/moved/client.json");
+        assert!(get_client(&moved, false, "https://pds.example", false, &origins).await.is_err());
+        let missing = format!("{origin}/apps/none/client.json");
+        assert!(get_client(&missing, false, "https://pds.example", false, &origins).await.is_err());
+    }
+
+    /// With no origin named, the same id is fetched from itself, which
+    /// nothing answers: the private base is never tried.
+    #[tokio::test]
+    async fn a_client_under_no_named_origin_is_not_read_from_a_private_base() {
+        use axum::routing::get;
+        let origin = "https://apps-unnamed.invalid";
+        let id = format!("{origin}/apps/notes/client.json");
+        let doc = public_client(&id, origin);
+        let base =
+            serve(axum::Router::new().route("/apps/notes/client.json", get(move || async move { axum::Json(doc) })))
+                .await;
+        let elsewhere = Origins::parse(&[format!("https://apps-elsewhere.example={base}")]).unwrap();
+        for origins in [Origins::default(), elsewhere] {
+            assert!(get_client(&id, false, "https://pds.example", false, &origins).await.is_err());
+        }
     }
 }

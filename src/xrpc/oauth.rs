@@ -106,7 +106,8 @@ pub(crate) async fn client_for(app: &App, client_id: &str) -> Result<Arc<Client>
     if let Some(r) = app.config.registered_clients.get(client_id) {
         return Ok(r.client.clone());
     }
-    client::get_client(client_id, app.config.dev_mode, &app.public_url, app.config.spaces).await
+    client::get_client(client_id, app.config.dev_mode, &app.public_url, app.config.spaces, &app.config.client_origins)
+        .await
 }
 
 /// Handle, DID or email to DID; global lookups, so any node can resolve.

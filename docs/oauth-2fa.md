@@ -189,6 +189,28 @@ way to an account's tokens is the key the operator registered and nothing else.
 
 The authorization server metadata lists `client_credentials` only while a service client is registered.
 
+### A private host with many clients
+
+Registering works for a few clients known at startup. A host on the private network that serves a client
+per app it hosts gains and loses clients while the server runs. `--oauth-client-origin`
+(`VLPDS_OAUTH_CLIENT_ORIGINS`) names such a host, as `<public origin>=<private base>`:
+
+```
+--oauth-client-origin https://apps.example.internal=http://apps.internal:8080
+```
+
+A client whose `client_id` is under the public origin is fetched from the same path at the private base,
+and so is its `jwks_uri` if that is under the origin too. The fetch may be plain http and may go to a
+private address, since you chose where it goes. It follows no redirect and is size-capped, and the
+document is checked and cached like any fetched one: its `client_id` has to be the URL it was asked for
+at, and its redirect URIs, scopes and keys meet the usual rules. A new app is a client from its first
+sign-in, with no restart.
+
+The public origin is `https://<host>` with nothing after the host, and the private base is
+`http(s)://<host>[:port]`. Repeat the flag or comma-separate for more, up to 8. A registered client with
+the same id wins. You vouch for every document the host serves under that origin, so name only a host
+you run, and note that whoever can publish an app there can describe a client.
+
 ## Second factors
 
 ```diagram
