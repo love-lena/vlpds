@@ -763,6 +763,18 @@ struct Args {
     /// Repeat for more, or give a JSON array (as VLPDS_OAUTH_CLIENTS must).
     #[arg(long, env = "VLPDS_OAUTH_CLIENTS")]
     oauth_client: Vec<String>,
+    /// An origin whose OAuth clients this server reads from an address of
+    /// yours, as `<public origin>=<private base>`:
+    /// `https://apps.example=http://apps.internal:8080`. A client whose id
+    /// is under the public origin has its metadata (and a `jwks_uri` under
+    /// it) fetched from the same path at the private base, over plain http
+    /// if you say so, and is otherwise checked like any other. For a host
+    /// only a private network reaches that serves a client per app it
+    /// hosts: a new app is a client from its first sign-in, with no
+    /// restart. You vouch for every document under the origin. Repeat or
+    /// comma-separate for more, at most 8.
+    #[arg(long, env = "VLPDS_OAUTH_CLIENT_ORIGINS", value_delimiter = ',')]
+    oauth_client_origin: Vec<String>,
     /// Sign-in tickets: an admin caller may mint a ticket for an account
     /// (vlpds.admin.createSignInTicket, audited), and a machine exchanges
     /// it once, within 5 minutes, for an OAuth session of that account at
@@ -1672,6 +1684,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
         sign_in_tickets: args.sign_in_tickets,
         registered_clients: std::sync::Arc::new(
             vlpds::oauth::registered::parse(&args.oauth_client, args.dev_mode).map_err(|e| anyhow::anyhow!(e))?,
+        ),
+        client_origins: std::sync::Arc::new(
+            vlpds::oauth::client::Origins::parse(&args.oauth_client_origin).map_err(|e| anyhow::anyhow!(e))?,
         ),
         invite_interval: flag_or_env(&args.invite_interval_ms, "PDS_INVITE_INTERVAL")
             .map(|v| v.parse::<u64>().map(Duration::from_millis))

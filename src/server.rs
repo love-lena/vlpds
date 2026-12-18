@@ -124,6 +124,9 @@ pub struct Config {
     /// OAuth clients the operator registered (`--oauth-client`), by id:
     /// their metadata is given, never fetched.
     pub registered_clients: std::sync::Arc<crate::oauth::registered::Registry>,
+    /// Origins whose OAuth clients are read from the operator's own address
+    /// for them (`--oauth-client-origin`).
+    pub client_origins: std::sync::Arc<crate::oauth::client::Origins>,
     /// None: accounts never earn codes.
     pub invite_interval: Option<Duration>,
     /// 0: from account creation.
@@ -347,6 +350,7 @@ impl Default for Config {
             token_exchange_providers: Vec::new(),
             sign_in_tickets: false,
             registered_clients: Default::default(),
+            client_origins: Default::default(),
             invite_interval: None,
             invite_epoch_ms: 0,
             mod_service_did: None,
