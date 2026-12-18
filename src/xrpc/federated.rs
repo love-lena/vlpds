@@ -418,7 +418,21 @@ fn button_view(p: &Provider) -> J {
 
 /// The buttons a sign-in page shows; empty when there are none to offer.
 async fn describe_providers(State(app): AppState) -> Json<J> {
-    Json(json!({"providers": offered(&app).iter().map(button_view).collect::<Vec<_>>()}))
+    let offered = offered(&app);
+    let mut out = json!({"providers": offered.iter().map(button_view).collect::<Vec<_>>()});
+    // the console's own sign-in (crate::admin_signin), when its provider is there to use
+    if let Some(p) = operator_provider(&app).and_then(|id| offered.iter().find(|p| p.id == id)) {
+        out["operatorSignIn"] = button_view(p);
+    }
+    Json(out)
+}
+
+/// The state row's purpose for an operator's console sign-in.
+const OPERATOR: &str = "operator";
+
+/// The provider operators sign in to the console with, if any.
+fn operator_provider(app: &App) -> Option<&str> {
+    app.config.admin_sign_in.as_deref().map(|s| s.provider.as_str())
 }
 
 /// `vlpds.admin.rewrapSecrets`' share: the providers' wrapped secrets and
@@ -599,6 +613,9 @@ struct StartQ {
     /// With `account`: only [`crate::oauth::ui::METHODS_RETURN`] means anything.
     #[serde(default, rename = "return")]
     ret: Option<String>,
+    /// The console's sign-in (crate::admin_signin): no account is involved.
+    #[serde(default)]
+    operator: Option<String>,
 }
 
 /// `link`: the provider asks which of its accounts to use, so a link never
@@ -647,7 +664,15 @@ async fn start_flow(State(app): AppState, headers: HeaderMap, Query(q): Query<St
     if rl::check_ip(&[&rl::GLOBAL_IP, &rl::OAUTH_SIGN_IN_IP], 1).is_err() {
         return page(&app, StatusCode::TOO_MANY_REQUESTS, "Too many sign-in attempts. Please try again later.");
     }
-    let (purpose, request_id, did, device, new_cookie) = if let Some(ru) = &q.request_uri {
+    let (purpose, request_id, did, device, new_cookie) = if q.operator.is_some() {
+        if operator_provider(&app) != Some(p.id.as_str()) {
+            return not_found();
+        }
+        match super::oauth::device_for(&app, &headers).await {
+            Ok((d, new)) => (OPERATOR, None, None, d, new),
+            Err(e) => return page(&app, StatusCode::INTERNAL_SERVER_ERROR, &e.description),
+        }
+    } else if let Some(ru) = &q.request_uri {
         match super::oauth::flow_for_federated(&app, &headers, ru, STATE_TTL).await {
             Ok((id, d, new)) => ("sign_in", Some(id), None, d, new),
             Err(r) => return r,
@@ -776,7 +801,11 @@ async fn callback_get(
         Err(e) => return page(&app, e.status, &e.message),
     };
     let Ok(st) = serde_json::from_slice::<FedState>(&raw) else { return refused(&app, "sign_in", EXPIRED) };
-    let purpose = if st.purpose == "link" { "link" } else { "sign_in" };
+    let purpose = match st.purpose.as_str() {
+        "link" => "link",
+        OPERATOR => OPERATOR,
+        _ => "sign_in",
+    };
     if st.provider != provider || st.purpose == "signup" {
         return refused(&app, purpose, EXPIRED);
     }
@@ -855,6 +884,76 @@ async fn callback_post(
     }
 }
 
+/// The identity the provider's answer vouches for: the code exchange and
+/// every id_token check. Err: the sign-in metric's result.
+async fn provider_identity(
+    app: &App,
+    p: &Provider,
+    state: &str,
+    resp: &Response_,
+) -> Result<crate::federated::oidc::Identity, &'static str> {
+    let (Some(code), None) = (resp.code.as_deref().filter(|c| !c.is_empty()), &resp.error) else {
+        return Err("provider_error");
+    };
+    let d = match app.federated.oidc.discovery(p, app.config.dev_mode).await {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(provider = %p.id, "sign-in provider unavailable: {e}");
+            return Err("provider_error");
+        }
+    };
+    let iss_ok = match &resp.iss {
+        Some(i) => *i == p.issuer,
+        None => !d.authorization_response_iss_parameter_supported,
+    };
+    if !iss_ok {
+        return Err("refused");
+    }
+    let token = app
+        .federated
+        .oidc
+        .exchange(&app.secrets, p, &d, code, &verifier(app, state), &callback_url(app, &p.id), app.config.dev_mode)
+        .await;
+    let id_token = match token {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(provider = %p.id, "sign-in provider code exchange failed: {e}");
+            return Err("provider_error");
+        }
+    };
+    match app.federated.oidc.validate(p, &d, &id_token, &nonce(app, state), app.config.dev_mode).await {
+        Ok(id) => Ok(id),
+        Err(e) => {
+            tracing::warn!(provider = %p.id, "id_token refused: {e}");
+            Err("refused")
+        }
+    }
+}
+
+/// An operator's console sign-in (crate::admin_signin): the email the
+/// provider vouches for, if it is on the list, in this browser's cookie.
+fn operator_signed_in(app: &App, p: &Provider, id: &crate::federated::oidc::Identity) -> Response {
+    let count = |r: &str| crate::metrics::FEDERATED_SIGN_INS.with_label_values(&[OPERATOR, r]).inc();
+    let settings = app.config.admin_sign_in.as_deref().filter(|s| s.provider == p.id);
+    let email = id.email.as_deref().filter(|_| p.trust_email && id.email_verified);
+    let Some(login) = settings.zip(email).and_then(|(s, e)| s.operator(e)) else {
+        count("refused");
+        tracing::warn!(provider = %p.id, email = ?id.email, "console sign-in refused: not an operator");
+        let who = email.unwrap_or("This sign-in");
+        let msg = format!("{who} is not an operator here.");
+        return super::oauth::error_page(app, StatusCode::FORBIDDEN, "Not an operator", &msg);
+    };
+    count("ok");
+    tracing::info!(provider = %p.id, operator = login, "console sign-in");
+    let https = app.public_url.starts_with("https://");
+    let mut r = see_other("/admin");
+    r.headers_mut().insert(
+        header::SET_COOKIE,
+        crate::admin_signin::sign_in_cookie(&app.config.jwt_secret, login, super::server::now_secs() as i64, https),
+    );
+    r
+}
+
 /// The used state's flow: the code exchange, the id_token checks, then the
 /// account it signs in to or the account it links to.
 async fn finish(
@@ -867,57 +966,32 @@ async fn finish(
 ) -> Response {
     use super::oauth::{AccountNotice as N, LoginError as L};
     let link = st.purpose == "link";
-    let purpose = if link { "link" } else { "sign_in" };
+    let operator = st.purpose == OPERATOR;
+    let purpose = match (link, operator) {
+        (true, _) => "link",
+        (_, true) => OPERATOR,
+        _ => "sign_in",
+    };
     let count = |r: &str| crate::metrics::FEDERATED_SIGN_INS.with_label_values(&[purpose, r]).inc();
-    let failed = async |e: L, n: N| match link {
-        true => super::oauth::account_notice(n),
-        false => super::oauth::federated_failed(app, headers, st.request_id.as_deref(), e).await,
+    let failed = async |e: L, n: N| match (link, operator) {
+        (true, _) => super::oauth::account_notice(n),
+        (_, true) => page(app, StatusCode::BAD_REQUEST, "The sign-in didn't complete. Open the console and try again."),
+        _ => super::oauth::federated_failed(app, headers, st.request_id.as_deref(), e).await,
     };
     let Some(p) = app.federated.providers.get(&st.provider) else {
         count("refused");
         return failed(L::Federated, N::Failed).await;
     };
-    let (Some(code), None) = (resp.code.as_deref().filter(|c| !c.is_empty()), &resp.error) else {
-        count("provider_error");
-        return failed(L::Federated, N::Failed).await;
-    };
-    let d = match app.federated.oidc.discovery(&p, app.config.dev_mode).await {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::warn!(provider = %p.id, "sign-in provider unavailable: {e}");
-            count("provider_error");
-            return failed(L::Federated, N::Failed).await;
-        }
-    };
-    let iss_ok = match &resp.iss {
-        Some(i) => *i == p.issuer,
-        None => !d.authorization_response_iss_parameter_supported,
-    };
-    if !iss_ok {
-        count("refused");
-        return failed(L::Federated, N::Failed).await;
-    }
-    let token = app
-        .federated
-        .oidc
-        .exchange(&app.secrets, &p, &d, code, &verifier(app, state), &callback_url(app, &p.id), app.config.dev_mode)
-        .await;
-    let id_token = match token {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::warn!(provider = %p.id, "sign-in provider code exchange failed: {e}");
-            count("provider_error");
-            return failed(L::Federated, N::Failed).await;
-        }
-    };
-    let id = match app.federated.oidc.validate(&p, &d, &id_token, &nonce(app, state), app.config.dev_mode).await {
+    let id = match provider_identity(app, &p, state, &resp).await {
         Ok(id) => id,
-        Err(e) => {
-            tracing::warn!(provider = %p.id, "id_token refused: {e}");
-            count("refused");
+        Err(result) => {
+            count(result);
             return failed(L::Federated, N::Failed).await;
         }
     };
+    if operator {
+        return operator_signed_in(app, &p, &id);
+    }
     if link {
         let did = st.did.clone().unwrap_or_default();
         let device = match super::oauth::device_for(app, headers).await {

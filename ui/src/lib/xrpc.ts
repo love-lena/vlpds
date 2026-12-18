@@ -174,14 +174,19 @@ const adminListeners = new Set<() => void>()
 // The operator a proxy signed in (vlpds.admin.getSession said `proxy`). Memory only: the
 // console asks again on load.
 let adminOperator: string | null = null
+// Who vouched for that operator: a proxy, or the sign-in provider (a cookie, which signOut ends).
+let adminOperatorByProvider = false
 
 export const getAdminToken = () => adminToken
 export const getAdminOperator = () => adminOperator
 /** What unlocks the console: the token, or a proxy's sign-in. */
 export const getAdminUnlock = () => adminToken ?? (adminOperator ? `proxy:${adminOperator}` : null)
 
-export function setAdminOperator(login: string | null) {
+export const getAdminOperatorByProvider = () => adminOperatorByProvider
+
+export function setAdminOperator(login: string | null, byProvider = false) {
   adminOperator = login
+  adminOperatorByProvider = !!login && byProvider
   adminListeners.forEach((l) => l())
 }
 
@@ -191,10 +196,15 @@ export function adminHeaders(): Record<string, string> | null {
   return adminOperator ? {} : null
 }
 
+function setAdminOperatorQuietly() {
+  adminOperator = null
+  adminOperatorByProvider = false
+}
+
 /** null also forgets a proxy's sign-in, so a 401 sends the console back to its gate. */
 export function setAdminToken(t: string | null) {
   adminToken = t
-  if (!t) adminOperator = null
+  if (!t) setAdminOperatorQuietly()
   try {
     if (t) sessionStorage.setItem(AKEY, t)
     else sessionStorage.removeItem(AKEY)

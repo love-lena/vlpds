@@ -615,12 +615,18 @@ pub async fn route(
     let client_ip = req.headers_mut().remove(crate::ratelimit::CLIENT_IP_HEADER);
     let resent = req.headers_mut().remove(RESEND_HEADER);
     let operator = req.headers_mut().remove(crate::admin_proxy::OPERATOR_HEADER);
+    let by_provider = req.headers_mut().remove(crate::admin_proxy::OPERATOR_PROVIDER_HEADER).is_some();
     if take_forwarded(&mut req, app) {
         if let Some(ip) = client_ip.and_then(|v| v.to_str().ok()?.trim().parse::<std::net::IpAddr>().ok()) {
             req.extensions_mut().insert(crate::ratelimit::ClientIp(ip.to_canonical()));
         }
         if let Some(login) = operator.as_ref().and_then(|v| v.to_str().ok()).filter(|l| !l.is_empty()) {
-            req.extensions_mut().insert(crate::admin_proxy::ProxyIdentity::Operator(login.into()));
+            use crate::admin_proxy::ProxyIdentity as P;
+            req.extensions_mut().insert(if by_provider {
+                P::Provider(login.into())
+            } else {
+                P::Operator(login.into())
+            });
         }
         if let Some(r) = resent.as_ref().and_then(Resend::parse) {
             req.extensions_mut().insert(r);
@@ -938,8 +944,13 @@ async fn forward(
     if let Some(ip) = client {
         rb = rb.header(crate::ratelimit::CLIENT_IP_HEADER, ip.to_string());
     }
-    if let Some(login) = parts.extensions.get::<crate::admin_proxy::ProxyIdentity>().and_then(|p| p.operator()) {
-        rb = rb.header(crate::admin_proxy::OPERATOR_HEADER, login);
+    if let Some(id) = parts.extensions.get::<crate::admin_proxy::ProxyIdentity>() {
+        if let Some(login) = id.operator() {
+            rb = rb.header(crate::admin_proxy::OPERATOR_HEADER, login);
+            if id.provider() {
+                rb = rb.header(crate::admin_proxy::OPERATOR_PROVIDER_HEADER, "1");
+            }
+        }
     }
     let progress = Arc::new(Progress::new());
     if axum::body::HttpBody::size_hint(&body).exact() == Some(0) {

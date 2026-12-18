@@ -73,7 +73,8 @@ pub struct Who {
     pub actor: String,
     pub ip: Option<String>,
     /// How the actor got in: `proxy` (the login was verified by the admin
-    /// listener's proxy), `token` (the admin token: `actor` is only what the
+    /// listener's proxy), `provider` (the email was verified by the sign-in
+    /// provider), `token` (the admin token: `actor` is only what the
     /// caller typed) or `service` (the moderation service's JWT). None: vlpds
     /// itself.
     pub auth: Option<&'static str>,
@@ -87,6 +88,9 @@ impl Who {
         let (actor, auth) = match creds {
             Credentials::ModService { iss } => (iss.clone(), "service"),
             _ => match creds.operator() {
+                Some(login) if matches!(creds, Credentials::Admin { provider: true, .. }) => {
+                    (login.to_string(), "provider")
+                }
                 Some(login) => (login.to_string(), "proxy"),
                 None => (actor_of(actor), "token"),
             },

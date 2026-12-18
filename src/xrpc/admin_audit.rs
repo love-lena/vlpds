@@ -72,6 +72,7 @@ pub const UNAUDITED: &[(&str, &str)] = &[
         "com.atproto.identity.refreshIdentity",
         "changes nothing: an admin caller only has the account's current identity announced again",
     ),
+    ("vlpds.admin.signOut", "changes nothing on the server: it clears the caller's own sign-in cookie"),
 ];
 
 /// The audited methods' actions, for a reader of [`AUDITED`].

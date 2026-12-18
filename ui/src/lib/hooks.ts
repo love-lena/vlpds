@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { getAdminOperator, getAdminUnlock, getSession, subscribeAdmin, subscribeSession } from './xrpc'
+import { getAdminOperator, getAdminOperatorByProvider, getAdminUnlock, getSession, subscribeAdmin, subscribeSession } from './xrpc'
 
 export const useSession = () => useSyncExternalStore(subscribeSession, getSession)
 /** The token or a proxy's sign-in; null while the console is locked. */
 export const useAdminUnlock = () => useSyncExternalStore(subscribeAdmin, getAdminUnlock)
 /** The operator a proxy signed in, if that's how the console is unlocked. */
 export const useAdminOperator = () => useSyncExternalStore(subscribeAdmin, getAdminOperator)
+/** Whether that operator signed in with the sign-in provider (and so can sign out). */
+export const useAdminOperatorByProvider = () => useSyncExternalStore(subscribeAdmin, getAdminOperatorByProvider)
 
 export type Load<T> = { data?: T; error?: unknown; loading: boolean; reload: () => void }
 

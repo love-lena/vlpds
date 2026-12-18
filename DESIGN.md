@@ -770,6 +770,14 @@ proxy names in `--admin-proxy-header` (`admin_proxy`), from
 that login in `x-vlpds-operator`, a peer-only header like the client
 address, stripped on both client listeners.
 
+An operator can also sign in to the console with a sign-in provider
+(`--admin-sign-in-provider`, `admin_signin`): the federated flow with
+purpose `operator`, which ends in no account and no device sign-in, only a
+signed cookie naming the email the provider vouched for, if it is in
+`--admin-sign-in-operators`. The cookie is read on both client listeners
+under the proxy login's same-origin rule, and a forward marks such an
+operator with `x-vlpds-operator-provider`, peer-only too.
+
 Cost (laptop A/B, `bench/results/peer-mtls-2026-10-02`, 2 in-process
 nodes): forwarded getRecord 104-105 µs CPU/request and 0.88-0.89 ms p50 /
 1.31-1.34 ms p99 with mTLS vs 104-108 µs and 0.89-0.92 / 1.34-1.38 ms over

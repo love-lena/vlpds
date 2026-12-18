@@ -152,6 +152,9 @@ pub struct Config {
     /// Operator identity from a proxy's header, read on the admin listener
     /// only ([`spawn_admin_listener`]). None: token auth alone.
     pub admin_proxy: Option<Arc<crate::admin_proxy::Settings>>,
+    /// Operator sign-in through a sign-in provider ([`crate::admin_signin`]).
+    /// None: the console never offers it.
+    pub admin_sign_in: Option<Arc<crate::admin_signin::Settings>>,
     pub peer_connections: usize,
     /// None: a lone node, with no peer listener, no `/internal/*`, and peer
     /// calls that fail.
@@ -362,6 +365,7 @@ impl Default for Config {
             rate_limits_enabled: true,
             trusted_proxies: Vec::new(),
             admin_proxy: None,
+            admin_sign_in: None,
             peer_connections: crate::http::DEFAULT_PEER_CONNECTIONS,
             peer_tls: None,
             rate_limit_bypass_key: None,
@@ -742,18 +746,25 @@ pub fn spawn_peer_listener(app: &Arc<xrpc::App>, listener: tokio::net::TcpListen
 }
 
 /// Stripped on [`public_router`], so a client's copy means nothing.
-const PEER_ONLY_HEADERS: [&str; 5] = [
+const PEER_ONLY_HEADERS: [&str; 6] = [
     crate::forward::FORWARDED_HEADER,
     "x-vlpds-internal",
     crate::ratelimit::CLIENT_IP_HEADER,
     crate::forward::RESEND_HEADER,
     crate::admin_proxy::OPERATOR_HEADER,
+    crate::admin_proxy::OPERATOR_PROVIDER_HEADER,
 ];
 
 /// [`router`] without `/internal/*`, and with the peer-only headers dropped
 /// before anything reads them: a forwarded marker is served as the client
-/// request it is, and `x-vlpds-internal` doesn't skip rate limits.
+/// request it is, and `x-vlpds-internal` doesn't skip rate limits. An
+/// operator's sign-in cookie ([`crate::admin_signin`]) is read here, on
+/// every client listener.
 pub fn public_router(app: &Arc<xrpc::App>) -> axum::Router {
+    stripped_router(app).layer(axum::middleware::from_fn_with_state(app.clone(), crate::admin_signin::layer))
+}
+
+fn stripped_router(app: &Arc<xrpc::App>) -> axum::Router {
     router(app).layer(axum::middleware::from_fn(
         |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
             let p = req.uri().path();

@@ -107,7 +107,7 @@ async fn get_head(State(app): AppState, MaybeAuth(creds): MaybeAuth, Query(q): Q
 }
 
 async fn get_repo_status(State(app): AppState, Query(q): Query<DidQ>) -> XResult<Json<J>> {
-    let acct = assert_available(&app, &q.did, Some(&Credentials::Admin { operator: None })).await?;
+    let acct = assert_available(&app, &q.did, Some(&Credentials::Admin { operator: None, provider: false })).await?;
     let active = acct.status.is_none();
     let mut out = json!({"did": q.did, "active": active});
     if let Some(st) = &acct.status {

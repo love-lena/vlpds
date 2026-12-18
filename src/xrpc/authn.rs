@@ -31,6 +31,9 @@ pub enum Credentials {
     /// named ([`crate::admin_proxy`]), which the audit log records.
     Admin {
         operator: Option<Arc<str>>,
+        /// `operator` signed in through the sign-in provider
+        /// ([`crate::admin_signin`]), not a proxy.
+        provider: bool,
     },
     /// A taken-down account's session (`allowTakendown`), accepted only by
     /// [`TAKENDOWN_METHODS`].
@@ -116,7 +119,7 @@ impl Credentials {
     /// The proxy-named operator of an admin request.
     pub fn operator(&self) -> Option<&str> {
         match self {
-            Credentials::Admin { operator } => operator.as_deref(),
+            Credentials::Admin { operator, .. } => operator.as_deref(),
             _ => None,
         }
     }
@@ -346,7 +349,10 @@ fn proxy_operator(parts: &Parts) -> Option<XResult<Credentials>> {
         return None;
     }
     Some(match parts.extensions.get::<crate::admin_proxy::ProxyIdentity>()? {
-        crate::admin_proxy::ProxyIdentity::Operator(login) => Ok(Credentials::Admin { operator: Some(login.clone()) }),
+        id @ (crate::admin_proxy::ProxyIdentity::Operator(login)
+        | crate::admin_proxy::ProxyIdentity::Provider(login)) => {
+            Ok(Credentials::Admin { operator: Some(login.clone()), provider: id.provider() })
+        }
         crate::admin_proxy::ProxyIdentity::Refused(why) => {
             Err(XrpcError { status: StatusCode::FORBIDDEN, error: "OperatorRefused".into(), message: why.clone() })
         }
@@ -383,7 +389,7 @@ pub async fn authenticate(app: &App, parts: &Parts) -> XResult<Credentials> {
     }
     if let Some(b) = h.strip_prefix("Basic ") {
         if vlatproto::xrpc::basic_admin_ok(b, &app.admin_token) {
-            return Ok(Credentials::Admin { operator: None });
+            return Ok(Credentials::Admin { operator: None, provider: false });
         }
         return Err(XrpcError::auth("invalid admin credentials"));
     }
