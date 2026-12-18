@@ -140,18 +140,40 @@ function AdminLogin() {
   const [error, setError] = useState<unknown>()
   const proxy = useProxySignIn()
   // The provider operators may sign in with, if the server offers one.
-  const [provider, setProvider] = useState<{ id: string; name: string }>()
+  // undefined: not known yet. null: none, so the token form. With one the server takes no
+  // token from a browser, and the form isn't shown.
+  const [provider, setProvider] = useState<{ id: string; name: string } | null>()
   useEffect(() => {
     call<{ operatorSignIn?: { id: string; name: string } }>('vlpds.server.describeSignInProviders')
-      .then((d) => setProvider(d.operatorSignIn))
-      .catch(() => {})
+      .then((d) => setProvider(d.operatorSignIn ?? null))
+      .catch(() => setProvider(null))
   }, [])
-  if (proxy.checking)
+  if (proxy.checking || provider === undefined)
     return (
       <>
         <Topbar where="Operator console" own />
         <main className="signin">
           <Spinner />
+        </main>
+      </>
+    )
+  if (provider)
+    return (
+      <>
+        <Topbar where="Operator console" own />
+        <main className="signin">
+          <div className="card">
+            <div className="inner">
+              <h1>Operator console</h1>
+              <p className="sub">Cluster health, live metrics and account administration.</p>
+              <ErrorNotice error={proxy.refused} />
+              <div className="row end">
+                <a className="btn primary" href={`/oauth/federated/start?provider=${encodeURIComponent(provider.id)}&operator=1`}>
+                  Sign in with {provider.name}
+                </a>
+              </div>
+            </div>
+          </div>
         </main>
       </>
     )
@@ -179,21 +201,11 @@ function AdminLogin() {
               <h1>Operator console</h1>
               <p className="sub">Cluster health, live metrics and account administration. The token stays in this tab only.</p>
               <ErrorNotice error={error ?? proxy.refused} />
-              {provider && (
-                <>
-                  <div className="row end">
-                    <a className="btn primary" href={`/oauth/federated/start?provider=${encodeURIComponent(provider.id)}&operator=1`}>
-                      Sign in with {provider.name}
-                    </a>
-                  </div>
-                  <p className="sub">Or unlock with the admin token.</p>
-                </>
-              )}
               <Field label="Admin token" hint="The server's --admin-token (VLPDS_ADMIN_TOKEN).">
-                <input type="password" value={token} onChange={(e) => setToken(e.target.value)} autoComplete="off" required autoFocus={!provider} />
+                <input type="password" value={token} onChange={(e) => setToken(e.target.value)} autoComplete="off" required autoFocus />
               </Field>
               <div className="row end">
-                <button className={provider ? 'btn' : 'btn primary'} disabled={busy}>
+                <button className="btn primary" disabled={busy}>
                   {busy && <Spinner />}
                   Unlock console
                 </button>

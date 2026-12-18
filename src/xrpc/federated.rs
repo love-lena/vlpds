@@ -427,6 +427,13 @@ async fn describe_providers(State(app): AppState) -> Json<J> {
     Json(out)
 }
 
+/// Whether operators can sign in to the console with a provider right now:
+/// the setting names one that is there to use. Then the console takes no
+/// admin token ([`super::authn::authenticate`]).
+pub(crate) fn operator_sign_in_offered(app: &App) -> bool {
+    operator_provider(app).is_some_and(|id| offered(app).iter().any(|p| p.id == id))
+}
+
 /// The state row's purpose for an operator's console sign-in.
 const OPERATOR: &str = "operator";
 

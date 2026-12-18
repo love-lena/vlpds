@@ -80,9 +80,16 @@ async fn an_operator_signs_in_through_the_provider() {
     let entry = log["entries"].as_array().unwrap().iter().find(|e| e["action"] == "sessions.revoke").expect("an entry");
     assert_eq!((&entry["actor"], &entry["auth"]), (&json!(PERSON), &json!("provider")), "{entry}");
 
-    // the token is untouched, and wins over the cookie
+    // the token still serves scripts and the CLI, and wins over the cookie
     let (st, j) = admin_get(&s, SESSION).await;
     assert_eq!((st, j), (200, json!({"auth": "token"})));
+    // but it opens no console: a browser's request with it is refused, right token or wrong
+    for token in ["dev-admin-token", "wrong"] {
+        let rb = s.http.get(format!("{}/xrpc/{SESSION}", s.base)).basic_auth("admin", Some(token));
+        let r = rb.header("sec-fetch-site", "same-origin").send().await.unwrap();
+        let (st, j): (u16, J) = (r.status().as_u16(), r.json().await.unwrap());
+        assert_eq!((st, &j["error"]), (403, &json!("TokenNotForConsole")), "{j}");
+    }
 
     // signing out takes the cookie back
     let url = format!("{}/xrpc/vlpds.admin.signOut", s.base);
@@ -139,6 +146,10 @@ async fn without_the_setting_there_is_no_console_sign_in() {
     assert!(d.get("operatorSignIn").is_none(), "{d}");
     let (st, _, _) = Browser::default().get(&s, &format!("{}{START}", s.base)).await;
     assert_eq!(st, 404);
+    // and the token opens the console, as it always has
+    let rb = s.http.get(format!("{}/xrpc/{SESSION}", s.base)).basic_auth("admin", Some("dev-admin-token"));
+    let r = rb.header("sec-fetch-site", "same-origin").send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
     // a cookie this server could have signed means nothing
     let c = format!("vlpds-operator={}", vlpds::admin_signin::mint(&s.app.config.jwt_secret, PERSON, 4_000_000_000));
     assert_eq!(call(&s, Some(&c), SESSION, None, true).await.0, 401);

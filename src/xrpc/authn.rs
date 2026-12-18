@@ -388,6 +388,15 @@ pub async fn authenticate(app: &App, parts: &Parts) -> XResult<Credentials> {
         return super::oauth::verify_dpop(app, tok, parts).await;
     }
     if let Some(b) = h.strip_prefix("Basic ") {
+        // Where operators sign in to the console with a provider, the token is for scripts and
+        // the CLI only. A browser says what it is (Fetch Metadata); nothing else sends this.
+        if parts.headers.contains_key("sec-fetch-site") && super::federated::operator_sign_in_offered(app) {
+            return Err(XrpcError {
+                status: StatusCode::FORBIDDEN,
+                error: "TokenNotForConsole".into(),
+                message: "the admin token doesn't open the console here: sign in with the sign-in provider".into(),
+            });
+        }
         if vlatproto::xrpc::basic_admin_ok(b, &app.admin_token) {
             return Ok(Credentials::Admin { operator: None, provider: false });
         }
