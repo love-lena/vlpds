@@ -111,10 +111,11 @@ export function AdminApp({ path }: { path: string }) {
   )
 }
 
-type Session = { auth: 'token' | 'proxy'; operator?: string }
+type Session = { auth: 'token' | 'proxy' | 'provider'; operator?: string }
 
 // Asked without a token: a proxy in front of the admin listener may already have named the
-// operator (docs/operations/admin-console.md "Sign-in through a proxy"). A 403 is a proxy
+// operator (docs/operations/admin-console.md "Sign-in through a proxy"), or the operator may
+// have signed in with the sign-in provider ("Sign-in through a sign-in provider"). A 403 is a proxy
 // sign-in that was refused (not an operator, or a cross-site request): shown above the token form.
 function useProxySignIn() {
   const [state, setState] = useState<{ checking: boolean; refused?: unknown }>({ checking: true })
@@ -122,7 +123,7 @@ function useProxySignIn() {
     let live = true
     call<Session>('vlpds.admin.getSession')
       .then((s) => {
-        if (s.auth === 'proxy' && s.operator) setAdminOperator(s.operator)
+        if ((s.auth === 'proxy' || s.auth === 'provider') && s.operator) setAdminOperator(s.operator, s.auth === 'provider')
         else if (live) setState({ checking: false })
       })
       .catch((e) => live && setState({ checking: false, refused: e instanceof XrpcError && e.status === 403 ? e : undefined }))
@@ -138,6 +139,13 @@ function AdminLogin() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
   const proxy = useProxySignIn()
+  // The provider operators may sign in with, if the server offers one.
+  const [provider, setProvider] = useState<{ id: string; name: string }>()
+  useEffect(() => {
+    call<{ operatorSignIn?: { id: string; name: string } }>('vlpds.server.describeSignInProviders')
+      .then((d) => setProvider(d.operatorSignIn))
+      .catch(() => {})
+  }, [])
   if (proxy.checking)
     return (
       <>
@@ -171,11 +179,21 @@ function AdminLogin() {
               <h1>Operator console</h1>
               <p className="sub">Cluster health, live metrics and account administration. The token stays in this tab only.</p>
               <ErrorNotice error={error ?? proxy.refused} />
+              {provider && (
+                <>
+                  <div className="row end">
+                    <a className="btn primary" href={`/oauth/federated/start?provider=${encodeURIComponent(provider.id)}&operator=1`}>
+                      Sign in with {provider.name}
+                    </a>
+                  </div>
+                  <p className="sub">Or unlock with the admin token.</p>
+                </>
+              )}
               <Field label="Admin token" hint="The server's --admin-token (VLPDS_ADMIN_TOKEN).">
-                <input type="password" value={token} onChange={(e) => setToken(e.target.value)} autoComplete="off" required autoFocus />
+                <input type="password" value={token} onChange={(e) => setToken(e.target.value)} autoComplete="off" required autoFocus={!provider} />
               </Field>
               <div className="row end">
-                <button className="btn primary" disabled={busy}>
+                <button className={provider ? 'btn' : 'btn primary'} disabled={busy}>
                   {busy && <Spinner />}
                   Unlock console
                 </button>

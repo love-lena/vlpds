@@ -20,6 +20,7 @@ use std::collections::{BinaryHeap, HashMap};
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/xrpc/vlpds.admin.getSession", get(get_session))
+        .route("/xrpc/vlpds.admin.signOut", post(sign_out))
         .route("/xrpc/vlpds.admin.listAccounts", get(list_accounts))
         .route("/xrpc/vlpds.admin.getAccountSecurity", get(get_account_security))
         .route("/xrpc/vlpds.admin.listSessions", get(list_sessions))
@@ -35,14 +36,27 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/xrpc/vlpds.admin.kickSubscriber", post(kick_subscriber))
 }
 
-/// How the caller got in: `token`, or `proxy` with the operator's login.
+/// How the caller got in: `token`, or `proxy` or `provider` with the operator's login.
 /// The console asks first, without a token, to skip its token form.
 async fn get_session(Auth(creds): Auth) -> XResult<Json<J>> {
     require_admin(&creds)?;
     Ok(Json(match creds.operator() {
+        Some(login) if matches!(creds, Credentials::Admin { provider: true, .. }) => {
+            json!({"auth": "provider", "operator": login})
+        }
         Some(login) => json!({"auth": "proxy", "operator": login}),
         None => json!({"auth": "token"}),
     }))
+}
+
+/// Ends this browser's provider sign-in (crate::admin_signin). The token
+/// and a proxy's login have nothing here to end.
+async fn sign_out(State(app): AppState, Auth(creds): Auth) -> XResult<Response> {
+    require_admin(&creds)?;
+    let mut r = Json(json!({})).into_response();
+    r.headers_mut()
+        .insert(header::SET_COOKIE, crate::admin_signin::sign_out_cookie(app.public_url.starts_with("https://")));
+    Ok(r)
 }
 
 pub fn internal_routes() -> Router<Arc<App>> {

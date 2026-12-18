@@ -62,6 +62,7 @@ edges:
 - Unlock it with the node's `--admin-token`. The console checks the token with a
   `getClusterStatus` call and keeps it in that browser tab only. Lock console forgets it.
 - Or let a proxy sign you in, with no token, as the next section shows.
+- Or sign in with the sign-in provider your accounts use, as [the section after it](#sign-in-through-a-sign-in-provider) shows.
 
 Every node serves the console, and any node will do. The Nodes & shards page is that node's view of the
 cluster, and account pages are routed to each account's owner.
@@ -186,6 +187,46 @@ listener), oauth2-proxy (`X-Auth-Request-Email`) and Pomerium are common choices
 `--admin-proxy-header` to that header and `--admin-proxy-from` to the proxy's address, and make
 sure the proxy overwrites the header on every request.
 
+### Sign-in through a sign-in provider
+
+If your accounts already sign in with an OpenID Connect provider (Okta, Google Workspace, Entra),
+operators can sign in to the console with it too. The token form gains a "Sign in with" button.
+It goes to the provider and back, and the console opens for an email on your list. Nothing has to
+sit in front of vlpds, and it works on every client listener, `--listen` included.
+
+Two flags turn it on, and they come together.
+
+| Flag | Example | What it does |
+|---|---|---|
+| `--admin-sign-in-provider` | `okta` | The id of a provider from [Sign-in providers](sign-in-providers.md). It must be marked `trustEmail`. |
+| `--admin-sign-in-operators` | `alice@example.com,bob@example.com` | The emails that may sign in, compared without case. Anyone else gets a 403 page that names the email the provider sent. |
+
+It uses the redirect address the provider already knows, so there's nothing to change at the
+provider. How it works:
+
+- The operator is the `email` in the provider's id_token, and only when the provider says it's
+  verified. No account is involved. An operator doesn't need one, and an account with an
+  operator's email gets nothing from it.
+- vlpds keeps the email in a signed cookie (`vlpds-operator`: `HttpOnly`, `SameSite=Strict`,
+  12 hours). Sign out, in the console's sidebar, clears it.
+- The cookie is checked against the list on every request. Taking an email off the list and
+  restarting ends that operator's sign-in. A change to `--jwt-secret` ends everyone's.
+- The cookie is ambient like a proxy's login, so the same rule applies: a call must come from the
+  console's own page, as [Sign-in through a proxy](#sign-in-through-a-proxy) describes. Another
+  site, or a link, can't act through your browser.
+- A request with an `Authorization` header is token auth, as ever. Scripts and the CLI use the
+  token.
+- A signed-in request skips rate limits as the token does, and the audit log records the email
+  with `auth: provider`.
+
+The cookie counts on `--listen` too. If that listener faces the internet, an operator's stolen
+browser session is an operator. Keep the list short, or keep to the token and a proxy.
+
+```bash
+VLPDS_ADMIN_SIGN_IN_PROVIDER=okta
+VLPDS_ADMIN_SIGN_IN_OPERATORS=alice@example.com,bob@example.com
+```
+
 ## Pages
 
 ```facts
@@ -251,7 +292,8 @@ another one over peer mTLS.
 
 | Method | Input | Answer |
 |---|---|---|
-| `getSession` (GET) | | `{auth: "token"}`, or `{auth: "proxy", operator}` for a login a proxy named ([Sign-in through a proxy](#sign-in-through-a-proxy)). The console asks it first, without a token |
+| `getSession` (GET) | | `{auth: "token"}`, `{auth: "proxy", operator}` for a login a proxy named ([Sign-in through a proxy](#sign-in-through-a-proxy)), or `{auth: "provider", operator}` for an email the sign-in provider vouched for ([Sign-in through a sign-in provider](#sign-in-through-a-sign-in-provider)). The console asks it first, without a token |
+| `signOut` | | Ends this browser's sign-in through the sign-in provider (it clears the cookie). The token and a proxy's login have nothing to end |
 | `listAccounts` (GET) | `q?` (handle prefix, email prefix or DID), `filter?` (`all`, `attention`, `deactivated`, `takendown`, `no2fa`, `unconfirmed`), `sort?` (`recent` or `slot`), `cursor?`, `limit?` (1-200, default 50) | `accounts`, each with its status, shard and node, email and whether it's confirmed, second factors, records, MST nodes, blobs and blob bytes from the repo's kept counts, `repoBytes` (`recordBytes` + `mstBytes`, see below), head rev and `lastCommitAt` · `counts`: `total`, `active`, `deactivated`, `takendown`, `suspended`, `unconfirmed` and `no2fa` over every account, with `approximate` while a shard's totals are loading, a node didn't answer or a shard has no owner · `cursor` while there's more · `missingShards` like `searchAccounts` |
 | `getAccountSecurity` (GET) | `did` | Passkeys (name, created, last used, synced, suspect), TOTP, email codes, recovery codes left, wrong-code counts and locks, trusted browsers, app passwords, OAuth-only and app-password switches, recent sign-ins and refused ones (`failed`: `wrong_password`, `wrong_code`, `factor_locked` or `rate_limited`, with `count` and `firstAt`) |
 | `getAccountKeys` (GET) | `did`, `refresh?` | The account's signing key and any pending one · the DID document's `verificationMethods` (from the resolver's cache, refetched with `refresh=true`), each with `matchesAccount` · for a did:plc, the directory's `rotationKeys`, each with its role (`server` for this PDS's current or retired key, `operator_recovery`, `other`). The rotation keys cost one request to the directory, so only an operator opening this asks |

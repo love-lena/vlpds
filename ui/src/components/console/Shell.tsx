@@ -7,9 +7,9 @@ import { ago, clock, dur, factorName, plural } from '../../lib/console/fmt'
 import { isSlow, lockoutsQ, openCasesQ, subscribersQ } from '../../lib/console/queries'
 import { heldSignInKeys, KEY_SHORT, rateLimitsQ, shortName } from '../../lib/console/ratelimits'
 import { crawlersQ } from '../../lib/console/sys'
-import { setTheme, useAdminOperator, useResolvedTheme } from '../../lib/hooks'
+import { setTheme, useAdminOperator, useAdminOperatorByProvider, useResolvedTheme } from '../../lib/hooks'
 import { Link, navigate, usePath } from '../../lib/router'
-import { getAdminOperator, setAdminToken } from '../../lib/xrpc'
+import { call, getAdminOperator, setAdminToken } from '../../lib/xrpc'
 import { closeDialog, DialogHost, isDialogOpen, openDialog } from './dialogs'
 import { detailPath, Drawer } from './Drawer'
 import { GLYPH, Kbd, Swatch, type Tone } from './kit'
@@ -36,6 +36,11 @@ function useTheme() {
 }
 
 const lock = () => setAdminToken(null)
+// Ends a sign-in made with the sign-in provider: the server takes its cookie back.
+const signOut = () =>
+  call('vlpds.admin.signOut', { method: 'POST' })
+    .catch(() => {})
+    .then(lock)
 
 export function shortcutsDialog() {
   const rows: [string[], string][] = [
@@ -99,6 +104,7 @@ function Side({ current }: { current: Section }) {
   const { view } = useClusterView()
   const live = useLiveState()
   const operator = useAdminOperator()
+  const byProvider = useAdminOperatorByProvider()
   let group = ''
   const v = view?.raw.version
   return (
@@ -133,8 +139,16 @@ function Side({ current }: { current: Section }) {
         )}
         {operator ? (
           <>
-            Signed in as <span className="mono">{operator}</span> by the proxy.
+            Signed in as <span className="mono">{operator}</span> {byProvider ? 'with the sign-in provider' : 'by the proxy'}.
             <br />
+            {byProvider && (
+              <>
+                <button type="button" className="cx-linklike" onClick={signOut}>
+                  Sign out
+                </button>{' '}
+                ·{' '}
+              </>
+            )}
           </>
         ) : (
           <>

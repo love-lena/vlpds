@@ -264,7 +264,9 @@ The audit log, cases and the list of active takedowns are objects in the bucket 
 `moderation/` (one per entry). So any node shows them, and they survive restarts, failovers and the
 account itself. Each action is also logged on the node (`target=vlpds::audit`).
 Each entry names who acted and how they got in (`auth`). That's the login a proxy signed in
-(`proxy`, see [Sign-in through a proxy](admin-console.md#sign-in-through-a-proxy)), the name the
+(`proxy`, see [Sign-in through a proxy](admin-console.md#sign-in-through-a-proxy)), the email a
+sign-in provider vouched for (`provider`, see
+[Sign-in through a sign-in provider](admin-console.md#sign-in-through-a-sign-in-provider)), the name the
 console sends with the admin token (`token`, and `admin` if none), or the moderation service's
 DID (`service`). A `token` name is only what the caller typed. [Audit log](admin-console.md#audit-log)
 lists every action and what an entry keeps.

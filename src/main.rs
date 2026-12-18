@@ -60,6 +60,16 @@ struct Args {
     /// --admin-proxy-header; the audit log names them.
     #[arg(long, env = "VLPDS_ADMIN_OPERATORS", value_delimiter = ',', requires = "admin_proxy_header")]
     admin_operators: Vec<String>,
+    /// The sign-in provider (its id) operators may sign in to the console
+    /// with, on every client listener: the console offers it beside the
+    /// token form. Unset: no such sign-in.
+    #[arg(long, env = "VLPDS_ADMIN_SIGN_IN_PROVIDER", requires = "admin_sign_in_operators")]
+    admin_sign_in_provider: Option<String>,
+    /// Emails (comma-separated) let in by --admin-sign-in-provider, as the
+    /// provider vouches for them (it must be marked trustEmail); the audit
+    /// log names them.
+    #[arg(long, env = "VLPDS_ADMIN_SIGN_IN_OPERATORS", value_delimiter = ',', requires = "admin_sign_in_provider")]
+    admin_sign_in_operators: Vec<String>,
     /// The peer listener: node-to-node traffic (forwards, /internal, log
     /// streams) over mTLS only (--peer-tls-dir), with the large peer HTTP/2
     /// windows and stream count; --advertise-url names it to peers
@@ -1724,6 +1734,12 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 &args.admin_proxy_from,
                 &args.admin_operators,
             )?)),
+            None => None,
+        },
+        admin_sign_in: match &args.admin_sign_in_provider {
+            Some(p) => {
+                Some(std::sync::Arc::new(vlpds::admin_signin::Settings::parse(p, &args.admin_sign_in_operators)?))
+            }
             None => None,
         },
         peer_connections: args.peer_connections,

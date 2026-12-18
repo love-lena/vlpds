@@ -28,6 +28,9 @@ use std::sync::Arc;
 
 /// Peer-only: the operator a forwarded request was authenticated as.
 pub const OPERATOR_HEADER: &str = "x-vlpds-operator";
+/// Peer-only, next to [`OPERATOR_HEADER`]: present when the sign-in
+/// provider named the operator.
+pub const OPERATOR_PROVIDER_HEADER: &str = "x-vlpds-operator-provider";
 
 /// Longest login kept (an email address fits).
 const MAX_LOGIN: usize = 256;
@@ -88,6 +91,9 @@ impl Settings {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProxyIdentity {
     Operator(Arc<str>),
+    /// An operator who signed in through the sign-in provider
+    /// ([`crate::admin_signin`]): the email it vouched for.
+    Provider(Arc<str>),
     /// A trusted proxy named someone, but not one the request may act as.
     Refused(String),
 }
@@ -95,9 +101,14 @@ pub enum ProxyIdentity {
 impl ProxyIdentity {
     pub fn operator(&self) -> Option<&str> {
         match self {
-            ProxyIdentity::Operator(l) => Some(l),
+            ProxyIdentity::Operator(l) | ProxyIdentity::Provider(l) => Some(l),
             ProxyIdentity::Refused(_) => None,
         }
+    }
+
+    /// Whether the sign-in provider, not a proxy, named the operator.
+    pub fn provider(&self) -> bool {
+        matches!(self, ProxyIdentity::Provider(_))
     }
 }
 
@@ -129,7 +140,7 @@ pub fn identify(
     if !s.operators.iter().any(|o| o == login) {
         return Some(ProxyIdentity::Refused(format!("{login} is not an operator here")));
     }
-    if let Err(why) = same_origin(headers, method, uri) {
+    if let Err(why) = same_origin(headers, method, uri, scheme(headers)) {
         return Some(ProxyIdentity::Refused(why));
     }
     Some(ProxyIdentity::Operator(login.into()))
@@ -140,7 +151,7 @@ pub fn identify(
 /// site did, or that no page did (`none`, a link opened from elsewhere). A
 /// non-browser client sends no Fetch Metadata, so its plain reads pass and
 /// the rest don't (scripts use the admin token).
-fn same_origin(headers: &HeaderMap, method: &Method, uri: &Uri) -> Result<(), String> {
+pub(crate) fn same_origin(headers: &HeaderMap, method: &Method, uri: &Uri, scheme: &str) -> Result<(), String> {
     let site = headers.get("sec-fetch-site").map(|v| v.to_str().unwrap_or("?"));
     let origin = headers.get(header::ORIGIN).map(|v| v.to_str().unwrap_or("?"));
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
@@ -149,7 +160,7 @@ fn same_origin(headers: &HeaderMap, method: &Method, uri: &Uri) -> Result<(), St
     if let Some(site) = site.filter(|s| *s != "same-origin" && !(*s == "none" && !xrpc)) {
         return cross(format!("Sec-Fetch-Site: {site}"));
     }
-    if let Some(o) = origin.filter(|o| !origin_is_host(o, scheme(headers), host)) {
+    if let Some(o) = origin.filter(|o| !origin_is_host(o, scheme, host)) {
         return cross(format!("Origin: {o}"));
     }
     let read = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
