@@ -373,7 +373,7 @@ impl PeerTls {
     pub fn server_config(self: &Arc<Self>) -> Arc<rustls::ServerConfig> {
         let mut c = rustls::ServerConfig::builder_with_provider(vlatproto::http::tls_provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
-            .expect("TLS 1.3 with the ring provider")
+            .expect("TLS 1.3 with the aws-lc-rs provider")
             .with_client_cert_verifier(Arc::new(ClientAuth(self.clone())))
             .with_cert_resolver(Arc::new(OwnCert(self.clone())));
         c.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -383,7 +383,7 @@ impl PeerTls {
     pub fn client_config(self: &Arc<Self>, expect: Expect, alpn: &[&[u8]]) -> rustls::ClientConfig {
         let mut c = rustls::ClientConfig::builder_with_provider(vlatproto::http::tls_provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
-            .expect("TLS 1.3 with the ring provider")
+            .expect("TLS 1.3 with the aws-lc-rs provider")
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(ServerAuth { tls: self.clone(), expect }))
             .with_client_cert_resolver(Arc::new(OwnCert(self.clone())));

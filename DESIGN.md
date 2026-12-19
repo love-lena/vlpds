@@ -713,7 +713,7 @@ no cleartext peer mode), and is authorized by the shared internal token
   and the advertised one differ in practice (`0.0.0.0` vs a host name, a
   fault proxy in bench/ha, a container port).
 - **Peer listener.** `--peer-listen` serves the full app (XRPC, OAuth,
-  `/internal/*`) with the peer h2 profile over TLS 1.3 (rustls, ring),
+  `/internal/*`) with the peer h2 profile over TLS 1.3 (rustls, aws-lc-rs, X25519MLKEM768 first),
   client certificates required. `--listen` always serves
   `server::public_router`: `/internal/*` answers 404 and the peer-only
   headers (`x-vlpds-forwarded`, `x-vlpds-internal`, `x-vlpds-client-ip`) are
@@ -1746,14 +1746,16 @@ marker without one; `partition.rs`
 `merging_halves_that_share_many_l0s_keeps_them` pins it.
 
 vlpds builds slatedb (and slatedb-common) from the fork
-`github.com/jazware/slatedb` via `[patch.crates-io]`, pinned by rev to the
-fork's `main`: upstream `main` at `8c1c6c33`, which carries both fixes
-above, plus the patches in the fork's `PATCHES.md` (the synchronous
-`next` / `next_batch` scan fast path; a compactor guard that fails an
-admin-submitted spec, i.e. reshard GC's forced compactions, instead of
-promoting it when it collides with a claimed job's destination or sources,
-which the executor's `assert!` would otherwise panic on; compaction output
-seeded into the DB cache; and a cache peek before building a loader).
+`github.com/jazware/slatedb` through vlsync's `vlsync-slatedb`, pinned by
+rev to the fork's `main`: upstream `main` at `06717572` (0.18.1), which
+carries both fixes above, plus the patches in the fork's `PATCHES.md` (the
+synchronous `next` / `next_batch` scan fast path; a compactor guard that
+fails an admin-submitted spec, i.e. reshard GC's forced compactions,
+instead of promoting it when it collides with a claimed job's destination
+or sources, which the executor's `assert!` would otherwise panic on;
+compaction output seeded into the DB cache; a cache peek before building a
+loader; and the object-store disk cache behind `--cache-dir`, which
+upstream deleted for its local mirror).
 
 **Protocol.** One reshard op at a time, cluster-wide, recorded in the
 layout as `op = {id, parents, children, driver}`:

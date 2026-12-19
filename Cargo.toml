@@ -44,11 +44,11 @@ test-level = ["vlsync-store/test-level"]
 [dependencies]
 # The storage layer and the firehose vlpds shares with vlRelay and delta
 # (vlsync), and atproto (vlatproto)
-vlsync-store = { git = "https://github.com/jazware/vlsync", rev = "b5531a1e0c0dc2eeffa9c5661e4d1bc72e3ed098" }
-vlatproto = { git = "https://github.com/jazware/vlatproto", rev = "3b20ae7ca73db0b7bc6f9aae41c8c5907e687d9b" }
-vlsync-firehose = { git = "https://github.com/jazware/vlsync", rev = "b5531a1e0c0dc2eeffa9c5661e4d1bc72e3ed098" }
+vlsync-store = { git = "https://github.com/jazware/vlsync", rev = "a5a1cf8c35e3ecc63ae80cf110c8d9b2a049f45d" }
+vlatproto = { git = "https://github.com/jazware/vlatproto", rev = "dcb27d5c2e191803e5b5c6192a37b99e3a18933a" }
+vlsync-firehose = { git = "https://github.com/jazware/vlsync", rev = "a5a1cf8c35e3ecc63ae80cf110c8d9b2a049f45d" }
 # the SlateDB fork every vlsync user builds against (its Cargo.toml lists the patches)
-slatedb = { package = "vlsync-slatedb", git = "https://github.com/jazware/vlsync", rev = "b5531a1e0c0dc2eeffa9c5661e4d1bc72e3ed098" }
+slatedb = { package = "vlsync-slatedb", git = "https://github.com/jazware/vlsync", rev = "a5a1cf8c35e3ecc63ae80cf110c8d9b2a049f45d" }
 # the SST block cache (partition.rs BlockCache): SlateDB's FoyerCache can't be resized
 foyer = "0.22"
 # log segment body compression (vlsync-store/src/segment.rs; the same zstd SlateDB links)
@@ -95,12 +95,12 @@ tokio-tungstenite = { version = "0.29", features = ["__rustls-tls"] }
 tikv-jemallocator = { version = "0.7", optional = true }
 tikv-jemalloc-ctl = { version = "0.7", features = ["stats"], optional = true }
 # GET /debug/pprof/heap: jemalloc's heap sampler, on from the start, as pprof
-vlsync-heapprof = { git = "https://github.com/jazware/vlsync", rev = "b5531a1e0c0dc2eeffa9c5661e4d1bc72e3ed098", features = ["axum"], optional = true }
+vlsync-heapprof = { git = "https://github.com/jazware/vlsync", rev = "a5a1cf8c35e3ecc63ae80cf110c8d9b2a049f45d", features = ["axum"], optional = true }
 mimalloc = { version = "0.1", optional = true }
 pyroscope = { version = "2.1", default-features = false, features = ["backend-pprof-rs"], optional = true }
 prost = { version = "0.14", optional = true }
 inferno = { version = "0.12", default-features = false, optional = true }
-slate-metrics = { git = "https://github.com/jazware/vlsync", rev = "b5531a1e0c0dc2eeffa9c5661e4d1bc72e3ed098", optional = true }
+slate-metrics = { git = "https://github.com/jazware/vlsync", rev = "a5a1cf8c35e3ecc63ae80cf110c8d9b2a049f45d", optional = true }
 prometheus = { version = "0.14", default-features = false }
 hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
@@ -119,22 +119,22 @@ tower = { version = "0.5", features = ["util"] }
 # web UI content types (src/xrpc/webui.rs)
 mime_guess = "2"
 tower-http = { version = "0.6", features = ["compression-gzip", "decompression-gzip", "decompression-deflate"] }
-# outbound email (src/mail.rs): async SMTP over rustls (ring, webpki roots), no native-tls
+# outbound email (src/mail.rs): async SMTP over rustls (aws-lc-rs, webpki roots), no native-tls
 # secrets at rest (src/secrets.rs): XChaCha20-Poly1305 under the local KEK;
 # unwrapped key material is zeroized on drop
 chacha20poly1305 = "0.11"
 zeroize = { version = "1", features = ["derive"] }
 # GCP service-account JWTs (RS256) for Cloud KMS tokens (src/secrets.rs);
-# already in the tree via rustls
+# already in the tree via rcgen
 ring = "0.17"
-lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "pool", "hostname", "builder", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "pool", "hostname", "builder", "tokio1", "tokio1-rustls", "aws-lc-rs", "webpki-roots"] }
 # Peer mTLS (src/peer_tls.rs; DESIGN.md "Exposure"): rustls on both ends of
-# node-to-node traffic, ring provider (already in the tree via reqwest and
+# node-to-node traffic, aws-lc-rs provider with X25519MLKEM768 first (already in the tree via reqwest and
 # lettre); rcgen for `vlpds admin tls` (cluster CA, node certs); x509-parser
 # reads the node identity (URI SAN) and expiry from certs.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "logging"] }
 rustls-pki-types = { version = "1", features = ["std"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "x509-parser"] }
 x509-parser = "0.18"
 time = { version = "0.3", default-features = false, features = ["std"] }
