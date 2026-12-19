@@ -66,6 +66,15 @@ impl Client {
         self.grant_types.iter().any(|g| g == TOKEN_EXCHANGE)
     }
 
+    /// Whether this client may use the token-exchange grant: the machine
+    /// client, or a confidential client under an origin the operator named
+    /// for it (`origins`, from [`exchange_origins`]).
+    pub fn may_exchange(&self, origins: &[String]) -> bool {
+        self.is_machine()
+            || (self.is_confidential()
+                && reqwest::Url::parse(&self.id).is_ok_and(|u| origins.contains(&u.origin().ascii_serialization())))
+    }
+
     /// The machine client's sessions get the long lifetimes although it has
     /// no key of its own: such a session stands where an app password, which
     /// never ran out, stood before, and a machine whose session has ended
@@ -537,6 +546,29 @@ impl Origins {
         let (_, base) = self.0.iter().find(|(public, _)| *public == origin)?;
         Some(format!("{base}{}{}", url.path(), url.query().map(|q| format!("?{q}")).unwrap_or_default()))
     }
+}
+
+/// `--token-exchange-client-origin`: each value an origin, `https://<host>`.
+pub fn exchange_origins(values: &[String]) -> Result<Vec<String>, String> {
+    let bad = |v: &str| {
+        format!("--token-exchange-client-origin \"{v}\": expected https://<host>, with nothing after the host")
+    };
+    let mut out = Vec::new();
+    for v in values.iter().map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        let u = reqwest::Url::parse(v).map_err(|_| bad(v))?;
+        let bare = u.username().is_empty() && u.password().is_none() && u.path() == "/" && u.query().is_none();
+        if u.scheme() != "https" || !bare || u.fragment().is_some() {
+            return Err(bad(v));
+        }
+        let origin = u.origin().ascii_serialization();
+        if !out.contains(&origin) {
+            out.push(origin);
+        }
+    }
+    if out.len() > MAX_ORIGINS {
+        return Err(format!("--token-exchange-client-origin: at most {MAX_ORIGINS} origins"));
+    }
+    Ok(out)
 }
 
 /// A client's document or its keys: from the operator's own address where

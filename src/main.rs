@@ -764,6 +764,28 @@ struct Args {
     /// the grant is not offered.
     #[arg(long, env = "VLPDS_TOKEN_EXCHANGE_PROVIDERS", value_delimiter = ',')]
     token_exchange_provider: Vec<String>,
+    /// An origin (`https://<host>`) whose confidential OAuth clients may
+    /// use the token-exchange grant too: a host of yours that signs people
+    /// in with the same provider and client as this server, and holds
+    /// their access token, gets each of its clients a session of that
+    /// person's account with the scopes the client declares. Nobody sees a
+    /// consent page for these, so you vouch for the host: it decides which
+    /// of its clients a person has allowed. The client authenticates with
+    /// private_key_jwt as for any grant. Needs --token-exchange-provider.
+    /// Repeat or comma-separate for more, at most 8.
+    #[arg(long, env = "VLPDS_TOKEN_EXCHANGE_CLIENT_ORIGINS", value_delimiter = ',')]
+    token_exchange_client_origin: Vec<String>,
+    /// Pass a sign-in provider's redirect on to another service that
+    /// started the sign-in itself, as `<provider id>=<https address>`: a
+    /// redirect to /oauth/federated/callback/<provider id> whose `state`
+    /// starts with "relay." is answered with a redirect to that address,
+    /// carrying the same query. For a service that signs people in with the
+    /// same provider and client as this server, where the provider knows
+    /// only this server's redirect address. This server reads nothing of
+    /// such a redirect: the code in it is of use only to whoever holds the
+    /// client's secret and started the request. Repeat or comma-separate.
+    #[arg(long, env = "VLPDS_FEDERATED_CALLBACK_RELAYS", value_delimiter = ',')]
+    federated_callback_relay: Vec<String>,
     /// An OAuth client's metadata document, as JSON, registered with this
     /// server: the document is used as given and nothing is fetched for it,
     /// so the client needs no public address (its keys go in `jwks`).
@@ -1691,6 +1713,10 @@ async fn run(args: Args) -> anyhow::Result<()> {
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty())
             .collect(),
+        token_exchange_client_origins: vlpds::oauth::client::exchange_origins(&args.token_exchange_client_origin)
+            .map_err(|e| anyhow::anyhow!(e))?,
+        callback_relays: vlpds::federated::callback_relays(&args.federated_callback_relay)
+            .map_err(|e| anyhow::anyhow!(e))?,
         sign_in_tickets: args.sign_in_tickets,
         registered_clients: std::sync::Arc::new(
             vlpds::oauth::registered::parse(&args.oauth_client, args.dev_mode).map_err(|e| anyhow::anyhow!(e))?,

@@ -782,6 +782,7 @@ async fn callback_get(
     super::moderation::ClientIp(ip): super::moderation::ClientIp,
     axum::extract::Path(provider): axum::extract::Path<String>,
     headers: HeaderMap,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     Query(q): Query<CallbackQ>,
 ) -> Response {
     use crate::ratelimit as rl;
@@ -790,6 +791,12 @@ async fn callback_get(
     }
     if rl::check_ip(&[&rl::GLOBAL_IP, &rl::OAUTH_SIGN_IN_IP], 1).is_err() {
         return page(&app, StatusCode::TOO_MANY_REQUESTS, "Too many sign-in attempts. Please try again later.");
+    }
+    // another service's sign-in, which the provider could only send here
+    // (`--federated-callback-relay`): passed on unread
+    let relays = &app.config.callback_relays;
+    if let Some(to) = crate::federated::relayed(relays, &provider, raw_query.as_deref().unwrap_or("")) {
+        return see_other(&to);
     }
     let (state, handoff) = match &q.handoff {
         Some(h) => match h.split_once('.') {
