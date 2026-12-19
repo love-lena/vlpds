@@ -1,3 +1,3 @@
 module github.com/jazware/vlpds/bench/ha/faultproxy
 
-go 1.27.3
+go 1.27.4

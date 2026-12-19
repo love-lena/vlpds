@@ -715,7 +715,7 @@ fn refusing() -> &'static reqwest::Client {
     static C: LazyLock<reqwest::Client> = LazyLock::new(|| {
         let tls = rustls::ClientConfig::builder_with_provider(vlatproto::http::tls_provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
-            .expect("TLS 1.3 with the ring provider")
+            .expect("TLS 1.3 with the aws-lc-rs provider")
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
         base("peer").https_only(true).tls_backend_preconfigured(tls).build().expect("reqwest client")
