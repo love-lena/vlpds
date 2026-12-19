@@ -657,6 +657,12 @@ pub async fn build(cfg: Config) -> anyhow::Result<Arc<xrpc::App>> {
     app.store_stats.start();
     xrpc::changes::attach(&app);
     if let Some(s) = &app.spaces {
+        // Before a request is taken: a node that was switched off must not serve
+        // spaces in the time its first refresh would take.
+        if let Err(e) = s.serving.refresh(&app.store, true).await {
+            tracing::warn!("Spaces serving switch could not be read; not serving spaces until it can: {e:#}");
+        }
+        crate::space::switch::spawn_refresher(&s.serving, app.store.clone());
         crate::metrics::init_space_counters();
         s.outbox.start(Arc::downgrade(&app));
         s.fanout.start(Arc::downgrade(&app));

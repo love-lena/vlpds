@@ -243,6 +243,27 @@ function SpacesOn() {
     if (r && (!r.loaded || !r.fresh)) banners.push({ id: `rev-${h.node}`, tone: 'err', title: `${h.node}: revocation list ${r.loaded ? 'stale' : 'not read yet'}`, desc: 'Credential reads wait for it. Check the bucket.' })
   }
 
+  // Any node the switch has reached counts as off: the others follow within a minute.
+  const servingOff = (health.data ?? []).find((h) => h.status?.serving === false)?.status
+  const canSwitch = (health.data ?? []).some((h) => h.status?.serving !== undefined)
+  if (servingOff) {
+    const sw = servingOff.servingSwitch
+    banners.unshift({
+      id: 'serving-off',
+      tone: 'warn',
+      title: 'Spaces is switched off',
+      desc: (
+        <>
+          Members’ calls answer 501. Nothing was deleted, and these pages still read what is stored.
+          {sw?.updatedBy && <> Switched off by {sw.updatedBy}{sw.updatedAt ? <> {when(sw.updatedAt)}</> : null}{sw.note ? `: ${sw.note}` : ''}.</>}
+        </>
+      ),
+    })
+  }
+  for (const h of health.data ?? []) {
+    if (h.status?.servingSwitchError) banners.push({ id: `sw-${h.node}`, tone: 'err', title: `${h.node}: the serving switch could not be read`, desc: h.status.servingSwitchError })
+  }
+
   const cols: Col<SpaceRow>[] = [
     {
       id: 'space',
@@ -275,7 +296,16 @@ function SpacesOn() {
           </>
         }
         updated={l.at}
-        actions={<OpenSpace />}
+        actions={
+          <>
+            {canSwitch && (
+              <button type="button" className={`cx-btn${servingOff ? '' : ' danger'}`} onClick={() => switchServing(!servingOff)}>
+                {servingOff ? 'Switch Spaces on' : 'Switch Spaces off'}
+              </button>
+            )}
+            <OpenSpace />
+          </>
+        }
       />
       <Banners items={banners} />
       <Tiles
@@ -510,6 +540,30 @@ function readRecords(handle: string, start: (reason: string) => void) {
     action: 'Read records',
     call: 'vlpds.admin.listSpaceRecords (audited)',
     run: async (v) => start(String(v.reason).trim()),
+  })
+}
+
+function switchServing(off: boolean) {
+  confirmAction({
+    tone: 'warn',
+    primary: !off,
+    title: off ? 'Switch Spaces off?' : 'Switch Spaces back on?',
+    items: off
+      ? [
+          'Members’ and apps’ calls to spaces answer 501 at once on this node, and within a minute on the others.',
+          'Nothing is deleted: every space, member and record stays stored, and comes back when you switch Spaces on.',
+          'No restart. These pages and audited reads go on working.',
+        ]
+      : ['Members’ and apps’ calls to spaces answer again at once on this node, and within a minute on the others.', 'What was stored before is served as it was.'],
+    fields: [{ id: 'note', label: 'Note (kept in the audit log)', type: 'textarea' }],
+    action: off ? 'Switch off' : 'Switch on',
+    call: 'vlpds.admin.setSpacesServing',
+    run: (v) =>
+      mutate({
+        run: () => admin('vlpds.admin.setSpacesServing', { body: { serving: !off, note: String(v.note ?? '').trim() || undefined } }),
+        changes: [],
+      }).then(() => void spacesStatusQ.refresh()),
+    done: off ? 'Spaces switched off' : 'Spaces switched on',
   })
 }
 

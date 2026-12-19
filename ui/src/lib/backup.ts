@@ -313,10 +313,11 @@ const equal = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every
 
 // ---------------------------------------------------------------- README
 
-/** vlpds says so in describeServer; any other server, or an error, is no. */
+/** vlpds says so in describeServer; any other server, an error, or one whose operator switched Spaces off, is no. */
 export async function serverRunsSpaces(c: BackupSource['call'], signal?: AbortSignal): Promise<boolean> {
   try {
-    return (await c('com.atproto.server.describeServer', { signal }))?.vlpds?.spaces === true
+    const said = (await c('com.atproto.server.describeServer', { signal }))?.vlpds
+    return said?.spaces === true && said.spacesServing !== false
   } catch {
     return false
   }

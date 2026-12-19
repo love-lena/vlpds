@@ -1380,10 +1380,15 @@ async fn describe_server(State(app): AppState) -> Json<J> {
     // Under a vlpds key so other clients don't read it as protocol; absent
     // without --spaces, so that response stays the reference's shape.
     if app.config.spaces {
-        out["vlpds"] = json!({"spaces": true});
+        // `spaces`: the node runs them. `spacesServing`: they answer now
+        // (crate::space::switch).
+        let serving = app.spaces.as_ref().is_some_and(|s| s.serving.serving());
+        out["vlpds"] = json!({"spaces": true, "spacesServing": serving});
         // the reference's flag for clients to discover the alpha (not in
-        // the lexicon)
-        out["spacesAlpha"] = json!(true);
+        // the lexicon): only while they answer
+        if serving {
+            out["spacesAlpha"] = json!(true);
+        }
     }
     Json(out)
 }

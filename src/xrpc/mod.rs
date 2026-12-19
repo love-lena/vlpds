@@ -305,12 +305,15 @@ pub fn router(app: Arc<App>) -> Router {
                 .merge(federated::xrpc_routes())
                 .merge(space_ops::routes())
                 .merge(match app.config.spaces {
+                    // What members and other hosts call is behind the serving switch
+                    // (crate::space::switch); what the operator calls is not.
                     true => space::routes()
                         .merge(space_policy::routes())
-                        .merge(space_admin::routes())
                         .merge(space_clear::routes())
                         .merge(space_import::routes())
                         .merge(space_meta::routes())
+                        .route_layer(axum::middleware::from_fn_with_state(app.clone(), space_ops::serving_gate))
+                        .merge(space_admin::routes())
                         .merge(admin_tools::space_routes()),
                     false => Router::new(),
                 }),

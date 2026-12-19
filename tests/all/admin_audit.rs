@@ -330,6 +330,8 @@ async fn every_audited_admin_write_names_its_operator() {
             // needs --spaces and a live notify registration:
             // spaces_console.rs registration_removal_is_audited checks it
             "vlpds.admin.removeSpaceRegistration" => {}
+            // needs --spaces: spaces_console.rs the_serving_switch_stops_members_and_keeps_what_is_stored
+            "vlpds.admin.setSpacesServing" => {}
             "vlpds.admin.requestCrawl" | "vlpds.admin.setCrawlers" => {
                 // nothing listens there: the ask fails at once
                 let relay = "http://127.0.0.1:9";

@@ -74,7 +74,7 @@ const SCOPE: &str = "space:com.example.group?collection=com.example.post&action=
 async fn describe_server_says_whether_spaces_run() {
     let on = spawn().await;
     let j = on.xrpc.get("com.atproto.server.describeServer", &[], &Auth::None).await.ok();
-    assert_eq!(j["vlpds"], json!({"spaces": true}), "{j}");
+    assert_eq!(j["vlpds"], json!({"spaces": true, "spacesServing": true}), "{j}");
     let off = TestServer::spawn().await;
     let j = off.xrpc.get("com.atproto.server.describeServer", &[], &Auth::None).await.ok();
     assert!(j.get("vlpds").is_none(), "{j}");
