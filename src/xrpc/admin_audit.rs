@@ -46,6 +46,7 @@ pub const AUDITED: &[(&str, &[&str])] = &[
     ("vlpds.admin.removeHandleDomain", &["domain.remove"]),
     ("vlpds.admin.removeSignInProvider", &["signin_provider.remove"]),
     ("vlpds.admin.removeSpaceRegistration", &["space.registration.remove"]),
+    ("vlpds.admin.setSpacesServing", &["spaces.serving.set"]),
     ("vlpds.admin.requestCrawl", &["crawlers.request"]),
     ("vlpds.admin.resetSecondFactors", &["second_factors.reset"]),
     ("vlpds.admin.revokeAppPassword", &["app_password.revoke"]),

@@ -22,6 +22,30 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/xrpc/vlpds.admin.getAccountSpaces", get(get_account_spaces))
         .route("/xrpc/vlpds.admin.getSpacesStatus", get(get_spaces_status))
         .route("/xrpc/vlpds.admin.removeSpaceRegistration", post(remove_registration))
+        .route("/xrpc/vlpds.admin.setSpacesServing", post(set_spaces_serving))
+}
+
+/// What a switched-off node answers a member method: the status and error a
+/// node without `--spaces` gives, so clients need know one refusal.
+pub(super) fn switched_off() -> XrpcError {
+    XrpcError {
+        status: StatusCode::NOT_IMPLEMENTED,
+        error: "MethodNotImplemented".into(),
+        message: "Spaces is switched off on this server".into(),
+    }
+}
+
+/// In front of the member methods: 501 while the serving switch is off
+/// (`crate::space::switch`).
+pub(super) async fn serving_gate(
+    State(app): AppState,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match app.spaces.as_ref().is_some_and(|s| !s.serving.serving()) {
+        true => switched_off().into_response(),
+        false => next.run(req).await,
+    }
 }
 
 pub fn internal_routes() -> Router<Arc<App>> {
@@ -522,7 +546,47 @@ async fn get_spaces_status(State(app): AppState, Auth(creds): Auth) -> XResult<J
     let node = app.cluster.as_ref().map(|c| c.cfg.node_id.clone());
     let mut out = node_status(sp);
     out["node"] = json!(node);
+    out["serving"] = json!(sp.serving.serving());
+    out["servingSwitch"] = json!(sp.serving.doc());
+    out["servingSwitchError"] = json!(sp.serving.error());
+    out["servingRefreshSecs"] = json!(crate::space::switch::REFRESH_EVERY.as_secs());
     Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct ServingIn {
+    serving: bool,
+    note: Option<String>,
+    actor: Option<String>,
+}
+
+/// Turns the member methods off or on for the cluster with no restart
+/// (`crate::space::switch`), audited (`spaces.serving.set`). This node
+/// follows at once, the others within `servingRefreshSecs`. Nothing stored
+/// is touched either way.
+async fn set_spaces_serving(
+    State(app): AppState,
+    Auth(creds): Auth,
+    ClientIp(ip): ClientIp,
+    Json(inp): Json<ServingIn>,
+) -> XResult<Json<J>> {
+    require_admin(&creds)?;
+    let sp = spaces_on(&app)?;
+    if inp.note.as_ref().is_some_and(|n| n.chars().count() > crate::space::switch::MAX_NOTE) {
+        let max = crate::space::switch::MAX_NOTE;
+        return Err(XrpcError::bad("InvalidRequest", format!("note: longer than {max} characters")));
+    }
+    let who = Who::of(&creds, inp.actor.as_deref(), ip);
+    let was = sp.serving.serving();
+    let doc = sp.serving.set(&app.store, inp.serving, &who.actor, inp.note).await.map_err(|e| XrpcError {
+        status: StatusCode::BAD_GATEWAY,
+        error: "UpstreamFailure".into(),
+        message: format!("{e:#}"),
+    })?;
+    let subject = SubjectRef::other("config", "spaces");
+    let detail = json!({"serving": doc.serving, "was": was});
+    audit(&app, &who, "spaces.serving.set", Some(&subject), doc.note.as_deref(), None, Some(detail)).await?;
+    Ok(Json(json!({"serving": doc.serving, "servingSwitch": doc})))
 }
 
 #[derive(Deserialize)]

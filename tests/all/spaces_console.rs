@@ -223,3 +223,79 @@ async fn registration_removal_is_audited() {
     let actions: Vec<&J> = log["entries"].as_array().unwrap().iter().map(|e| &e["action"]).collect();
     assert_eq!(actions, [&json!("space.read"), &json!("space.registration.remove")], "{log}");
 }
+
+/// The serving switch: off, a member's calls answer 501 as on a node without
+/// the flag and the operator's reads go on; a node starting then is off too;
+/// on again, what was written is still there. The change is audited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_serving_switch_stops_members_and_keeps_what_is_stored() {
+    let s = TestServer::spawn_with(|c| c.spaces = true).await;
+    let a = SpaceClient::new(&s, "ssw", OWNER).await;
+    let space = a.create_space(TYPE, "main").await;
+    a.create_record(&space, COLL, Some("one"), rec(1)).await.ok();
+    let record = [("space", space.as_str()), ("repo", a.did.as_str()), ("collection", COLL), ("rkey", "one")];
+    let describe = async || s.xrpc.get("com.atproto.server.describeServer", &[], &Auth::None).await.ok();
+    let status = async || s.xrpc.get("vlpds.admin.getSpacesStatus", &[], &Auth::Admin).await.ok();
+
+    let d = describe().await;
+    assert_eq!((&d["vlpds"], &d["spacesAlpha"]), (&json!({"spaces": true, "spacesServing": true}), &json!(true)));
+    assert_eq!((status().await["serving"].clone(), status().await["servingSwitch"].clone()), (json!(true), J::Null));
+
+    let off = json!({"serving": false, "note": "a pause", "actor": "op"});
+    s.xrpc.post("vlpds.admin.setSpacesServing", &off, &Auth::None).await.err_status(401);
+    s.xrpc.post("vlpds.admin.setSpacesServing", &off, &Auth::Bearer(a.session_jwt.clone())).await.err_status(401);
+    a.get("com.atproto.space.getRecord", &record).await.ok();
+
+    let r = s.xrpc.post("vlpds.admin.setSpacesServing", &off, &Auth::Admin).await.ok();
+    assert_eq!(r["serving"], json!(false));
+    a.get("com.atproto.space.getRecord", &record).await.err(501, "MethodNotImplemented");
+    a.get("com.atproto.space.listSpaces", &[]).await.err(501, "MethodNotImplemented");
+    a.create_record(&space, COLL, Some("two"), rec(2)).await.err(501, "MethodNotImplemented");
+    a.post("com.atproto.space.createSpace", json!({"spaceType": TYPE, "skey": "late"})).await.err_status(501);
+    let d = describe().await;
+    assert_eq!(d["vlpds"], json!({"spaces": true, "spacesServing": false}));
+    assert!(d.get("spacesAlpha").is_none(), "{d}");
+    let st = status().await;
+    assert_eq!(
+        (&st["serving"], &st["servingSwitch"]["note"], &st["servingSwitch"]["updatedBy"]),
+        (&json!(false), &json!("a pause"), &json!("op"))
+    );
+    // the operator still sees what is stored
+    let l = s.xrpc.get("vlpds.admin.listSpaces", &[], &Auth::Admin).await.ok();
+    assert_eq!((l["totals"]["spaces"].clone(), l["totals"]["records"].clone()), (json!(1), json!(1)), "{l}");
+    let e = s.xrpc.get("vlpds.admin.getAuditLog", &[], &Auth::Admin).await.ok();
+    let e = e["entries"].as_array().unwrap().iter().find(|e| e["action"] == "spaces.serving.set").expect("audited");
+    assert_eq!(
+        (&e["actor"], &e["reason"], &e["detail"]),
+        (&json!("op"), &json!("a pause"), &json!({"serving": false, "was": true}))
+    );
+
+    // a node that starts now reads the same object before it serves
+    let restarted = vlpds::space::switch::Switch::new();
+    restarted.refresh(&s.app.store, true).await.unwrap();
+    assert!(!restarted.serving());
+
+    s.xrpc.post("vlpds.admin.setSpacesServing", &json!({"serving": true}), &Auth::Admin).await.ok();
+    let got = a.get("com.atproto.space.getRecord", &record).await.ok();
+    assert!(got["value"]["text"].as_str().unwrap().contains(SECRET), "{got}");
+    a.create_record(&space, COLL, Some("two"), rec(2)).await.ok();
+    assert_eq!(describe().await["spacesAlpha"], json!(true));
+}
+
+/// A node that cannot read the switch at its start serves no spaces; one
+/// that cannot re-read it later keeps what it had.
+#[tokio::test]
+async fn a_switch_that_cannot_be_read_fails_off_only_at_the_start() {
+    use object_store::{memory::InMemory, path::Path, ObjectStore, ObjectStoreExt, PutPayload};
+    use std::sync::Arc;
+    let raw: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let store = vlsync_store::store::Store { raw: raw.clone(), prefix: "t".into(), latency: None };
+    raw.put(&Path::from("t/config/spaces.json"), PutPayload::from("not json")).await.unwrap();
+    let later = vlpds::space::switch::Switch::new();
+    assert!(later.refresh(&store, false).await.is_err() && later.serving());
+    let first = vlpds::space::switch::Switch::new();
+    assert!(first.refresh(&store, true).await.is_err() && !first.serving() && first.error().is_some());
+    raw.delete(&Path::from("t/config/spaces.json")).await.unwrap();
+    first.refresh(&store, false).await.unwrap();
+    assert!(first.serving() && first.error().is_none());
+}

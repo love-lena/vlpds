@@ -166,10 +166,30 @@ permissions, and the space data stays in the bucket. Space-only blobs stay priva
 without the flag still answers `BlobNotFound` for a blob only space records name
 ([Blobs](privacy.md#blobs)).
 
+### Turning serving off without a restart
+
+A node running with `--spaces` also has a serving switch. Off, every `com.atproto.space.*` and
+`com.atproto.memberspace.*` method answers 501 `MethodNotImplemented`, as on a node without the flag,
+and `describeServer` says `vlpds.spacesServing: false` and drops `spacesAlpha`. Nothing is deleted:
+spaces, members, records and KEM keys stay as they are, and switching back on serves them as they
+were. The console's Spaces pages and the audited reads (`listSpaceRecords`, `getSpaceRecord`) keep
+working while it is off, and so do the node's own background jobs.
+
+Flip it on the console's Spaces tab, or call `vlpds.admin.setSpacesServing` with
+`{"serving": false, "note": "..."}`. It writes a `spaces.serving.set` audit entry. The state is the
+object `{prefix}/config/spaces.json`; with no object a node serves. The node that takes the call
+follows at once, and the others re-read the object every 60 s. A node reads it before it takes its
+first request, so a restart doesn't switch Spaces back on. If it can't read the object then, it
+serves no spaces until it can.
+
+Tokens issued while it is off still carry their space permissions, and space-only blobs stay
+private, as they are while it is on.
+
 ## Console
 
 The operator console has a Spaces tab. On a node without `--spaces` it says Spaces is off, and the
-methods behind it answer 501.
+methods behind it answer 501. On a node with it, the tab has the serving switch
+([Turning serving off without a restart](#turning-serving-off-without-a-restart)).
 
 - The overview counts the spaces your accounts govern, the space repos stored here, their members,
   writers and records. Its health table asks every node for `vlpds.admin.getSpacesStatus` every

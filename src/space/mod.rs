@@ -13,6 +13,7 @@
 //! on, a Spaces NSID without a handler answers 501 rather than reaching the
 //! `atproto-proxy` fallback. The serving side:
 //!
+//! - [`switch`]: whether the member methods answer now, changed with no restart.
 //! - [`rows`]: the values of the `s*` state families (keys in `crate::state`).
 //! - [`repo`]: space writes and space host ops on the repo worker.
 //! - [`heads`]: durable space repo heads for reads.
@@ -51,6 +52,7 @@ pub mod revocations;
 pub mod rows;
 mod sfv;
 pub mod star;
+pub mod switch;
 pub mod token;
 
 use std::sync::Arc;
@@ -80,6 +82,8 @@ pub struct Spaces {
     pub revocations: revocations::Revocations,
     pub credentials: credcache::CredCache,
     pub limits: Limits,
+    /// Whether the member methods answer now ([`switch`]).
+    pub serving: Arc<switch::Switch>,
     /// notifyRepoUpdates received from the cluster's other nodes' outboxes.
     pub peer_notifies: std::sync::atomic::AtomicU64,
     /// Account and takedown-set reads from SlateDB on this node: the caches
@@ -163,6 +167,7 @@ impl Spaces {
     pub fn new(limits: Limits) -> Spaces {
         Spaces {
             limits,
+            serving: Default::default(),
             peer_notifies: Default::default(),
             cache_fills: Default::default(),
             imports: Default::default(),

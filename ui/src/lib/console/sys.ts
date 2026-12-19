@@ -212,6 +212,11 @@ export type SpacesStatus = {
   fanout: { pending: number; queueMax: number }
   revocations: { entries: number; hardCap: number; blockedSpaces: number; blockedAuthorities: number; saturated: boolean; loaded: boolean; fresh: boolean; refreshEverySecs: number; staleAfterSecs: number }
   credentialCache: { entries: number; max: number }
+  /** Whether the member methods answer now, and who last switched them (absent on an older node). */
+  serving?: boolean
+  servingSwitch?: { serving: boolean; updatedAt?: string; updatedBy?: string; note?: string } | null
+  servingSwitchError?: string | null
+  servingRefreshSecs?: number
 }
 /** getSpacesStatus from every node: queue depths and caches, a series of its own. */
 export const spacesStatusQ = shared({
