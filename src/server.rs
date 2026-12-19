@@ -118,6 +118,14 @@ pub struct Config {
     /// OAuth session at `/oauth/token` (the token-exchange grant). Empty:
     /// the grant is not offered.
     pub token_exchange_providers: Vec<String>,
+    /// Origins whose confidential clients may use that grant for a person
+    /// their own host signed in (`--token-exchange-client-origin`), each as
+    /// `https://<host>`. Empty: only the built-in machine client may.
+    pub token_exchange_client_origins: Vec<String>,
+    /// Where a sign-in provider's redirect is passed on when another
+    /// service started the sign-in (`--federated-callback-relay`), by
+    /// provider id.
+    pub callback_relays: std::collections::HashMap<String, String>,
     /// Sign-in tickets (`crate::oauth::ticket`): the operator may mint one
     /// for an account and a machine exchange it for an OAuth session.
     pub sign_in_tickets: bool,
@@ -351,6 +359,8 @@ impl Default for Config {
             plc: Default::default(),
             invite_required: false,
             token_exchange_providers: Vec::new(),
+            token_exchange_client_origins: Vec::new(),
+            callback_relays: Default::default(),
             sign_in_tickets: false,
             registered_clients: Default::default(),
             client_origins: Default::default(),

@@ -2020,7 +2020,11 @@ async fn token_inner(
         claim(app, r, OAuthError::invalid_client("client assertion replayed")).await?;
     }
     let grant_type = p.get("grant_type").map(String::as_str).unwrap_or("");
-    if !client.grant_types.iter().any(|g| g == grant_type)
+    // the exchange is the operator's to allow a client, not the client's to declare
+    let exchange =
+        grant_type == client::TOKEN_EXCHANGE && client.may_exchange(&app.config.token_exchange_client_origins);
+    if !exchange
+        && !client.grant_types.iter().any(|g| g == grant_type)
         && matches!(
             grant_type,
             "authorization_code" | "refresh_token" | client::TOKEN_EXCHANGE | registered::SERVICE_GRANT
@@ -2154,8 +2158,11 @@ struct Caller<'a> {
 /// with a sign-in provider this server uses: the provider's access token
 /// (`subject_token`, of the provider `subject_issuer` names) is exchanged
 /// for a session of the account that identity signs in to. Nobody sees a
-/// consent page, so only the built-in machine client may ask, and only for
-/// providers the operator named (`--token-exchange-provider`). The session
+/// consent page, so only the built-in machine client may ask, or a
+/// confidential client under an origin the operator vouched for
+/// (`--token-exchange-client-origin`: a host that signed the person in
+/// itself, for one of its clients), and only for providers the operator
+/// named (`--token-exchange-provider`). The session
 /// is bound to the proof's key and ends when the identity is unlinked, like
 /// one the provider signed in through a browser.
 async fn exchange_grant(
@@ -2180,7 +2187,8 @@ async fn exchange_grant(
     if param("actor_token").is_some() {
         return Err(OAuthError::invalid_request("\"actor_token\" is not supported"));
     }
-    let all = client::machine_scope(app.config.spaces);
+    // the machine client's scopes follow `--spaces`; another client's are its document's
+    let all = if client.is_machine() { client::machine_scope(app.config.spaces) } else { client.scopes.join(" ") };
     let scope = requested_scope(client, param("scope").unwrap_or(&all), app.config.spaces)?;
     // who the token is for: a ticket names the account itself; a provider's
     // token names an identity, which finds or makes one

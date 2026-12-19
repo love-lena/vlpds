@@ -431,6 +431,47 @@ as a provider sign-in.
 for that client can write to that person's repo. Keep it to a provider and a client whose
 tokens only reach machines the person owns.
 
+### A host of yours that signs people in itself
+
+A service on your own network may be the one people sign in to: it is the provider's client, it
+holds the person's access token, and it hosts apps that each write to the store as that person
+with a client of their own. Sending the person through this server's sign-in and consent pages
+for every such app asks them the same thing twice. Name the host's origin instead:
+
+```
+--token-exchange-client-origin https://apps.example.internal
+```
+
+(`VLPDS_TOKEN_EXCHANGE_CLIENT_ORIGINS`, comma-separated, at most 8.) A **confidential** client
+whose id is under that origin may then use the same grant as the machine client above: it
+authenticates with `private_key_jwt` as for any grant, sends the person's access token, and gets
+a session of their account with **the scopes its own metadata declares** (or fewer, with
+`scope`), refreshed as that client. Its metadata is found as always: registered
+(`--oauth-client`), or fetched, from your own address with `--oauth-client-origin`. It does not
+have to list the grant, and it keeps the authorization-code flow if it declares it.
+
+Nobody sees a consent page for these sessions, so **you vouch for the host**: it decides which
+of its clients a person has allowed, and a host that asks for a session the person never
+allowed gets one. Everything else is as above: the provider must be named with
+`--token-exchange-provider`, the token must be live and issued to this server's client at the
+provider (so the host and this server are one client there), a second sign-in step is never
+skipped, and a public client is refused.
+
+**One redirect address at the provider.** Such a host needs the provider to send people back to
+it after they sign in, and a provider lists redirect addresses one by one. Where adding the
+host's is not yours to do, this server can pass the redirect on:
+
+```
+--federated-callback-relay okta=https://apps.example.internal/signed-in
+```
+
+(`VLPDS_FEDERATED_CALLBACK_RELAYS`.) The host starts its own sign-in at the provider with this
+server's callback, `/oauth/federated/callback/<provider id>`, as the redirect address, and a
+`state` that starts with `relay.`. This server answers that redirect with one to the address
+you gave, carrying the same query, and reads nothing of it: the code is of use only to whoever
+holds the client's secret and the request's PKCE verifier, which is the host. A `state` this
+server made itself never has a dot in it.
+
 ### A ticket, for an account no provider vouches for
 
 A test's accounts have no person and no provider identity, so there is no token to exchange. With

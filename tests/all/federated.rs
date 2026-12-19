@@ -2089,6 +2089,113 @@ async fn a_provider_token_is_exchanged_for_an_oauth_session() {
     assert_eq!(refused(exchange_token(&s, &key, "closed", &t).await), no);
 }
 
+/// A host the operator vouched for signs a person in itself, with the same
+/// provider and client, and gets one of its own clients a session of that
+/// person's account: the client's declared scopes and no more, no consent
+/// page, its own key. A client under no such origin is refused as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vouched_hosts_client_exchanges_a_provider_token() {
+    let app_client = "https://apps.example.com/apps/notes/client.json";
+    let elsewhere = "https://other.example.com/client.json";
+    let (sk, jwk) = client_key();
+    let mut md = confidential_metadata(app_client, "https://apps.example.com/granted/notes", &jwk);
+    md["scope"] = json!("atproto repo:app.example.note");
+    let docs = [md.to_string(), confidential_metadata(elsewhere, "https://other.example.com/cb", &jwk).to_string()];
+    let reg = Arc::new(vlpds::oauth::registered::parse(&docs, false).unwrap());
+    let s = spawn_with(|c| {
+        c.token_exchange_providers = vec!["example".into()];
+        c.token_exchange_client_origins = vec!["https://apps.example.com".into()];
+        c.registered_clients = reg;
+    })
+    .await;
+    let idp = Idp::start().await;
+    add_provider(&s, &idp, "example", json!({"signup": "open", "trustEmail": true})).await;
+    let acct = create_account(&s, "fed").await;
+    link(&s, &mut Browser::default(), &acct).await;
+    let token = idp.access_token(CLIENT_ID);
+    let key = DpopKey::new();
+    let ask = |client: &'static str, assert: bool, extra: Vec<(&'static str, &'static str)>| {
+        let assertion = client_assertion(&sk, client, &s.base);
+        let (s, key, token) = (&s, &key, token.clone());
+        async move {
+            let mut pairs = vec![
+                ("grant_type", TOKEN_EXCHANGE),
+                ("client_id", client),
+                ("subject_token", token.as_str()),
+                ("subject_token_type", ACCESS_TOKEN_TYPE),
+                ("subject_issuer", "example"),
+            ];
+            if assert {
+                pairs.push(("client_assertion_type", JWT_BEARER));
+                pairs.push(("client_assertion", assertion.as_str()));
+            }
+            pairs.extend(extra);
+            as_post(s, key, "/oauth/token", &pairs).await
+        }
+    };
+
+    let r = ask(app_client, true, vec![]).await;
+    assert_eq!((r.status, &r.body["sub"]), (200, &json!(acct.did)), "{}", r.body);
+    assert_eq!(r.body["scope"], json!("atproto repo:app.example.note"), "{}", r.body);
+    let access = r.body["access_token"].as_str().unwrap().to_string();
+    let write = |access: String, collection: &'static str| {
+        let (s, key, did) = (&s, &key, acct.did.clone());
+        async move {
+            let rec = json!({"repo": did, "collection": collection, "record": {"$type": collection, "text": "hi"}});
+            xrpc_dpop(s, key, &access, "POST", "com.atproto.repo.createRecord", Some(rec)).await.status
+        }
+    };
+    assert_eq!(write(access.clone(), "app.example.note").await, 200);
+    assert_eq!(write(access.clone(), "app.example.other").await, 403, "only what the client declares");
+
+    // refreshed as the same client, with its key
+    let assertion = client_assertion(&sk, app_client, &s.base);
+    let pairs = [
+        ("grant_type", "refresh_token"),
+        ("client_id", app_client),
+        ("refresh_token", r.body["refresh_token"].as_str().unwrap()),
+        ("client_assertion_type", JWT_BEARER),
+        ("client_assertion", assertion.as_str()),
+    ];
+    let again = as_post(&s, &key, "/oauth/token", &pairs).await;
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(write(again.body["access_token"].as_str().unwrap().to_string(), "app.example.note").await, 200);
+
+    // never without the client's own key, never more than it declares
+    let r = ask(app_client, false, vec![]).await;
+    assert_ne!(r.status, 200, "{}", r.body);
+    let r = ask(app_client, true, vec![("scope", "atproto transition:generic")]).await;
+    assert_eq!((r.status, &r.body["error"]), (400, &json!("invalid_scope")), "{}", r.body);
+    // a client under an origin the operator did not name
+    let r = ask(elsewhere, true, vec![]).await;
+    assert_eq!((r.status, &r.body["error"]), (400, &json!("unauthorized_client")), "{}", r.body);
+}
+
+/// A redirect whose state says another service started the sign-in is passed
+/// on to the address the operator gave for the provider, query and all; with
+/// no such address it is an expired sign-in like any unknown state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relayed_callback_is_passed_on_unread() {
+    let relay = "https://home.example.com/_signed-in";
+    let s = spawn_with(|c| {
+        c.callback_relays = [("example".to_string(), relay.to_string())].into();
+    })
+    .await;
+    let idp = Idp::start().await;
+    add_provider(&s, &idp, "example", json!({"signup": "open", "trustEmail": true})).await;
+    let other = Idp::start().await;
+    add_provider(&s, &other, "second", json!({"signup": "open", "trustEmail": true})).await;
+    let mut b = Browser::default();
+    let query = "code=abc&state=relay.0123456789abcdef";
+    let (st, h, _) = b.get(&s, &format!("{}/oauth/federated/callback/example?{query}", s.base)).await;
+    assert_eq!((st, location(&h)), (303, format!("{relay}?{query}")));
+    let (st, _, _) = b.get(&s, &format!("{}/oauth/federated/callback/second?{query}", s.base)).await;
+    assert_ne!(st, 303, "no address was given for this provider");
+    let (st, _, _) =
+        b.get(&s, &format!("{}/oauth/federated/callback/example?code=abc&state=0123456789abcdef", s.base)).await;
+    assert_ne!(st, 303, "this server's own states are its own");
+}
+
 /// The grant is not offered, or advertised, unless the operator names a provider.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_token_exchange_is_off_unless_a_provider_is_named() {
