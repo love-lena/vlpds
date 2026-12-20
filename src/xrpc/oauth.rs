@@ -106,8 +106,15 @@ pub(crate) async fn client_for(app: &App, client_id: &str) -> Result<Arc<Client>
     if let Some(r) = app.config.registered_clients.get(client_id) {
         return Ok(r.client.clone());
     }
-    client::get_client(client_id, app.config.dev_mode, &app.public_url, app.config.spaces, &app.config.client_origins)
-        .await
+    client::get_client(
+        client_id,
+        app.config.dev_mode,
+        &app.public_url,
+        app.config.spaces,
+        &app.config.machine_space_types,
+        &app.config.client_origins,
+    )
+    .await
 }
 
 /// Handle, DID or email to DID; global lookups, so any node can resolve.
@@ -263,7 +270,8 @@ async fn first_party_metadata(State(app): AppState) -> Response {
 
 /// The client of machines that exchange a sign-in provider's token.
 async fn machine_metadata(State(app): AppState) -> Response {
-    let mut r = Json(client::machine_metadata(&app.public_url, app.config.spaces)).into_response();
+    let mut r = Json(client::machine_metadata(&app.public_url, app.config.spaces, &app.config.machine_space_types))
+        .into_response();
     cors(r.headers_mut());
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=600"));
     r
@@ -2187,8 +2195,12 @@ async fn exchange_grant(
     if param("actor_token").is_some() {
         return Err(OAuthError::invalid_request("\"actor_token\" is not supported"));
     }
-    // the machine client's scopes follow `--spaces`; another client's are its document's
-    let all = if client.is_machine() { client::machine_scope(app.config.spaces) } else { client.scopes.join(" ") };
+    // the machine client's scopes follow `--spaces` and `--machine-space-type`; another client's are its document's
+    let all = if client.is_machine() {
+        client::machine_scope(app.config.spaces, &app.config.machine_space_types)
+    } else {
+        client.scopes.join(" ")
+    };
     let scope = requested_scope(client, param("scope").unwrap_or(&all), app.config.spaces)?;
     // who the token is for: a ticket names the account itself; a provider's
     // token names an identity, which finds or makes one

@@ -712,12 +712,37 @@ pub const MACHINE_SPACE_SCOPE: &str = "space:*?authority=*&action=read_self spac
 space:*?action=read_self&manage=create&manage=update&manage=delete";
 
 /// Every scope a machine's session is given unless it asks for fewer.
-pub fn machine_scope(spaces: bool) -> String {
-    if spaces {
-        format!("{MACHINE_SCOPE} {MACHINE_SPACE_SCOPE}")
-    } else {
-        MACHINE_SCOPE.to_string()
+/// `shared` (`--machine-space-type`) names the space types a machine also
+/// reaches under any authority: it reads what the members of such a space
+/// share and writes its owner's records there, where the space's own policy
+/// admits the owner. The type bounds it: a space of any other type that
+/// someone else governs stays as above.
+pub fn machine_scope(spaces: bool, shared: &[String]) -> String {
+    if !spaces {
+        return MACHINE_SCOPE.to_string();
     }
+    let mut scope = format!("{MACHINE_SCOPE} {MACHINE_SPACE_SCOPE}");
+    for ty in shared {
+        scope.push_str(&format!(" space:{ty}?authority=*&collection=*"));
+    }
+    scope
+}
+
+/// `--machine-space-type`: each value a space type's NSID.
+pub fn machine_space_types(values: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for v in values.iter().map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        if !crate::oauth::scopes::is_nsid(v) {
+            return Err(format!("--machine-space-type \"{v}\": expected a space type's NSID, like com.example.team"));
+        }
+        if !out.iter().any(|o| o == v) {
+            out.push(v.to_string());
+        }
+    }
+    if out.len() > MAX_ORIGINS {
+        return Err(format!("--machine-space-type: at most {MAX_ORIGINS} types"));
+    }
+    Ok(out)
 }
 
 pub fn machine_id(public_url: &str) -> String {
@@ -726,7 +751,7 @@ pub fn machine_id(public_url: &str) -> String {
 
 /// Not a document `validate_metadata` would take from anyone else: no
 /// redirect, no authorization code, and a grant no fetched client may name.
-pub fn machine_metadata(public_url: &str, spaces: bool) -> J {
+pub fn machine_metadata(public_url: &str, spaces: bool, shared: &[String]) -> J {
     let origin = public_url.trim_end_matches('/');
     let host = reqwest::Url::parse(origin).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
     json!({
@@ -734,7 +759,7 @@ pub fn machine_metadata(public_url: &str, spaces: bool) -> J {
         "client_name": format!("{host} (machines signed in for their owner)"),
         "client_uri": origin,
         "redirect_uris": [],
-        "scope": machine_scope(spaces),
+        "scope": machine_scope(spaces, shared),
         "grant_types": [TOKEN_EXCHANGE, "refresh_token"],
         "response_types": [],
         "application_type": "native",
@@ -743,12 +768,12 @@ pub fn machine_metadata(public_url: &str, spaces: bool) -> J {
     })
 }
 
-fn machine_client(public_url: &str, spaces: bool) -> Client {
+fn machine_client(public_url: &str, spaces: bool, shared: &[String]) -> Client {
     Client {
         id: machine_id(public_url),
-        metadata: machine_metadata(public_url, spaces),
+        metadata: machine_metadata(public_url, spaces, shared),
         redirect_uris: Vec::new(),
-        scopes: machine_scope(spaces).split(' ').map(String::from).collect(),
+        scopes: machine_scope(spaces, shared).split(' ').map(String::from).collect(),
         grant_types: vec![TOKEN_EXCHANGE.into(), "refresh_token".into()],
         response_types: Vec::new(),
         auth_method: "none".into(),
@@ -770,13 +795,14 @@ pub async fn get_client(
     dev_mode: bool,
     public_url: &str,
     spaces: bool,
+    shared: &[String],
     origins: &Origins,
 ) -> Result<Arc<Client>, OAuthError> {
     if let Some(c) = CLIENTS.get(client_id) {
         return Ok(c);
     }
     let client = Arc::new(if client_id == machine_id(public_url) {
-        machine_client(public_url, spaces)
+        machine_client(public_url, spaces, shared)
     } else if client_id == first_party_id(public_url) {
         parse_client_id(client_id, dev_mode)?;
         validate_metadata(client_id, first_party_metadata(public_url), false, dev_mode)?
@@ -1407,15 +1433,15 @@ mod tests {
         .await;
         let origins = Origins::parse(&[format!("{origin}={base}")]).unwrap();
 
-        let c = get_client(&good, false, "https://pds.example", false, &origins).await.unwrap();
+        let c = get_client(&good, false, "https://pds.example", false, &[], &origins).await.unwrap();
         assert!(c.allows_redirect_uri(&format!("{origin}/apps/notes/callback")));
         assert!(!c.is_confidential());
 
-        assert!(get_client(&other, false, "https://pds.example", false, &origins).await.is_err());
+        assert!(get_client(&other, false, "https://pds.example", false, &[], &origins).await.is_err());
         let moved = format!("{origin}/apps/moved/client.json");
-        assert!(get_client(&moved, false, "https://pds.example", false, &origins).await.is_err());
+        assert!(get_client(&moved, false, "https://pds.example", false, &[], &origins).await.is_err());
         let missing = format!("{origin}/apps/none/client.json");
-        assert!(get_client(&missing, false, "https://pds.example", false, &origins).await.is_err());
+        assert!(get_client(&missing, false, "https://pds.example", false, &[], &origins).await.is_err());
     }
 
     /// With no origin named, the same id is fetched from itself, which
@@ -1431,7 +1457,7 @@ mod tests {
                 .await;
         let elsewhere = Origins::parse(&[format!("https://apps-elsewhere.example={base}")]).unwrap();
         for origins in [Origins::default(), elsewhere] {
-            assert!(get_client(&id, false, "https://pds.example", false, &origins).await.is_err());
+            assert!(get_client(&id, false, "https://pds.example", false, &[], &origins).await.is_err());
         }
     }
 }

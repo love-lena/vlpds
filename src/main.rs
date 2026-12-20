@@ -775,6 +775,16 @@ struct Args {
     /// Repeat or comma-separate for more, at most 8.
     #[arg(long, env = "VLPDS_TOKEN_EXCHANGE_CLIENT_ORIGINS", value_delimiter = ',')]
     token_exchange_client_origin: Vec<String>,
+    /// A space type (an NSID) that a machine's session reaches in spaces
+    /// other accounts govern too: it reads what the members share and
+    /// writes its owner's records there, wherever the space's policy admits
+    /// the owner. Without this a machine reaches only the spaces its owner
+    /// governs. Name the types your own tools make shared spaces with, and
+    /// no wider: the session can ask for a credential to any space of the
+    /// type its owner is a member of. Needs --spaces. Repeat or
+    /// comma-separate for more, at most 8.
+    #[arg(long, env = "VLPDS_MACHINE_SPACE_TYPES", value_delimiter = ',')]
+    machine_space_type: Vec<String>,
     /// Pass a sign-in provider's redirect on to another service that
     /// started the sign-in itself, as `<provider id>=<https address>`: a
     /// redirect to /oauth/federated/callback/<provider id> whose `state`
@@ -1714,6 +1724,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
             .filter(|p| !p.is_empty())
             .collect(),
         token_exchange_client_origins: vlpds::oauth::client::exchange_origins(&args.token_exchange_client_origin)
+            .map_err(|e| anyhow::anyhow!(e))?,
+        machine_space_types: vlpds::oauth::client::machine_space_types(&args.machine_space_type)
             .map_err(|e| anyhow::anyhow!(e))?,
         callback_relays: vlpds::federated::callback_relays(&args.federated_callback_relay)
             .map_err(|e| anyhow::anyhow!(e))?,

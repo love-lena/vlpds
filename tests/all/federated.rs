@@ -4,6 +4,7 @@
 //! the form_post handoff, every id_token check, state binding, unlink and
 //! its revocations, second factors, and the feature-level gate.
 
+use crate::common::spaces::{signed_get_as, Holder};
 use crate::oauth::*;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
@@ -2331,7 +2332,7 @@ async fn a_machines_session_reaches_its_owners_spaces_when_spaces_run() {
     })
     .await;
     let client: J = s.http.get(machine_client(&s)).send().await.unwrap().json().await.unwrap();
-    assert_eq!(client["scope"], json!(vlpds::oauth::client::machine_scope(true)), "{client}");
+    assert_eq!(client["scope"], json!(vlpds::oauth::client::machine_scope(true, &[])), "{client}");
     let owner = create_account(&s, "spm").await;
     let key = DpopKey::new();
     let r = exchange_ticket(&s, &key, &ticket_for(&s, &owner.did).await).await;
@@ -2378,4 +2379,117 @@ async fn a_machines_session_reaches_its_owners_spaces_when_spaces_run() {
     let off = spawn_with(|c| c.sign_in_tickets = true).await;
     let client: J = off.http.get(machine_client(&off)).send().await.unwrap().json().await.unwrap();
     assert_eq!(client["scope"], json!("atproto transition:generic"), "{client}");
+}
+
+/// A machine's session for `did`, from a ticket: its key and access token.
+async fn machine_session(s: &Srv, did: &str) -> (DpopKey, String) {
+    let key = DpopKey::new();
+    let r = exchange_ticket(s, &key, &ticket_for(s, did).await).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let access = r.body["access_token"].as_str().unwrap().to_string();
+    (key, access)
+}
+
+/// A space credential for `space` as the machine's owner, bound to
+/// `holder`: the delegation token, then the authority's answer as is.
+async fn machine_credential(s: &Srv, key: &DpopKey, access: &str, holder: &Holder, space: &str) -> Resp {
+    let ask = format!("com.atproto.space.getDelegationToken?space={space}");
+    let token = xrpc_dpop(s, key, access, "GET", &ask, None).await;
+    if token.status != 200 {
+        return token;
+    }
+    let body = json!({"space": space, "credentialKey": holder.did, "delegationToken": token.body["token"]});
+    let url = format!("{}/xrpc/com.atproto.space.authorizeSpaceSync", s.base);
+    let r = s.http.post(url).json(&body).send().await.unwrap();
+    let (status, headers) = (r.status().as_u16(), r.headers().clone());
+    Resp { status, headers, body: r.json().await.unwrap_or(J::Null) }
+}
+
+/// With `--machine-space-type`, a machine's session reaches a space of that
+/// type another account governs, as far as the space's member list admits
+/// its owner: it reads what the authority wrote and writes its owner's own
+/// records there. An account not on the list gets nothing, a space of
+/// another type stays out of reach, and so does every such space where the
+/// setting names no type.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_machines_session_reaches_a_shared_space_of_a_named_type() {
+    let (team, other, coll) = ("com.example.team", "com.example.other", "com.example.note");
+    let s = spawn_with(|c| {
+        c.sign_in_tickets = true;
+        c.spaces = true;
+        c.machine_space_types = vec![team.to_string()];
+    })
+    .await;
+    let client: J = s.http.get(machine_client(&s)).send().await.unwrap().json().await.unwrap();
+    let scope = client["scope"].as_str().unwrap();
+    assert!(scope.ends_with(" space:com.example.team?authority=*&collection=*"), "{scope}");
+
+    let owner = create_account(&s, "shr1").await;
+    let member = create_account(&s, "shr2").await;
+    let outsider = create_account(&s, "shr3").await;
+    let (okey, oaccess) = machine_session(&s, &owner.did).await;
+    let (mkey, maccess) = machine_session(&s, &member.did).await;
+    let (xkey, xaccess) = machine_session(&s, &outsider.did).await;
+
+    // the owner makes a space of each type with the member on its list, and writes one record
+    let mut spaces = Vec::new();
+    for kind in [team, other] {
+        let asked = json!({"spaceType": kind, "skey": "ours", "policy": {"$type": "com.atproto.memberspace.policy"}});
+        let made = xrpc_dpop(&s, &okey, &oaccess, "POST", "com.atproto.space.createSpace", Some(asked)).await;
+        assert_eq!(made.status, 200, "{}", made.body);
+        let space = made.body["space"].as_str().unwrap().to_string();
+        let members = json!({"space": space, "members": [{"did": member.did, "read": true, "write": true}]});
+        let put = xrpc_dpop(&s, &okey, &oaccess, "POST", "com.atproto.memberspace.putMembers", Some(members)).await;
+        assert_eq!(put.status, 200, "{}", put.body);
+        let record = json!({"$type": coll, "text": "for the team"});
+        let write = json!({"space": space, "repo": owner.did, "collection": coll, "rkey": "one", "record": record});
+        let w = xrpc_dpop(&s, &okey, &oaccess, "POST", "com.atproto.space.createRecord", Some(write)).await;
+        assert_eq!(w.status, 200, "{}", w.body);
+        spaces.push(space);
+    }
+    let (shared, unnamed) = (&spaces[0], &spaces[1]);
+
+    // the member's machine reads the owner's record with a credential, and writes its own
+    let holder = Holder::new();
+    let cred = machine_credential(&s, &mkey, &maccess, &holder, shared).await;
+    assert_eq!(cred.status, 200, "{}", cred.body);
+    let credential = cred.body["credential"].as_str().unwrap();
+    let q = [("space", shared.as_str()), ("repo", owner.did.as_str()), ("collection", coll), ("rkey", "one")];
+    let got = signed_get_as(&s.http, &holder, &s.base, "com.atproto.space.getRecord", &q, credential, &owner.did).await;
+    assert_eq!((got.status, &got.json["value"]["text"]), (200, &json!("for the team")), "{}", got.text());
+    let record = json!({"$type": coll, "text": "from a member"});
+    let write = json!({"space": shared, "repo": member.did, "collection": coll, "rkey": "two", "record": record});
+    let w = xrpc_dpop(&s, &mkey, &maccess, "POST", "com.atproto.space.createRecord", Some(write.clone())).await;
+    assert_eq!(w.status, 200, "{}", w.body);
+
+    // an account not on the list: the authority says there is no such space
+    let cred = machine_credential(&s, &xkey, &xaccess, &Holder::new(), shared).await;
+    assert_eq!((cred.status, &cred.body["error"]), (400, &json!("SpaceNotFound")), "{}", cred.body);
+
+    // a space of a type the setting does not name: the member's machine asks for nothing there
+    let cred = machine_credential(&s, &mkey, &maccess, &Holder::new(), unnamed).await;
+    assert_eq!((cred.status, &cred.body["error"]), (403, &json!("ScopeMissingError")), "{}", cred.body);
+    let mut into = write.clone();
+    into["space"] = json!(unnamed);
+    let w = xrpc_dpop(&s, &mkey, &maccess, "POST", "com.atproto.space.createRecord", Some(into)).await;
+    assert_eq!((w.status, &w.body["error"]), (403, &json!("ScopeMissingError")), "{}", w.body);
+
+    // no type named: a member's machine reaches no space another account governs
+    let plain = spawn_with(|c| {
+        c.sign_in_tickets = true;
+        c.spaces = true;
+    })
+    .await;
+    let owner = create_account(&plain, "shr4").await;
+    let member = create_account(&plain, "shr5").await;
+    let (okey, oaccess) = machine_session(&plain, &owner.did).await;
+    let (mkey, maccess) = machine_session(&plain, &member.did).await;
+    let asked = json!({"spaceType": team, "skey": "ours", "policy": {"$type": "com.atproto.memberspace.policy"}});
+    let made = xrpc_dpop(&plain, &okey, &oaccess, "POST", "com.atproto.space.createSpace", Some(asked)).await;
+    let space = made.body["space"].as_str().unwrap().to_string();
+    let members = json!({"space": space, "members": [{"did": member.did, "read": true, "write": true}]});
+    let put = xrpc_dpop(&plain, &okey, &oaccess, "POST", "com.atproto.memberspace.putMembers", Some(members)).await;
+    assert_eq!(put.status, 200, "{}", put.body);
+    let cred = machine_credential(&plain, &mkey, &maccess, &Holder::new(), &space).await;
+    assert_eq!((cred.status, &cred.body["error"]), (403, &json!("ScopeMissingError")), "{}", cred.body);
 }

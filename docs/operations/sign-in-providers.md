@@ -383,6 +383,13 @@ is listed on the account page under the client's name and revoked there, or by t
   password reaches no space, so without these a machine could not either. In a space someone
   else governs, a machine's session lists and reads the owner's own repo there and writes
   nothing.
+- `--machine-space-type <NSID>` (`VLPDS_MACHINE_SPACE_TYPES`, at most 8) widens that for spaces
+  of the named types: there a machine's session also reaches a space someone else governs, as
+  far as the space's own policy admits its owner. It gets a delegation token, so it reads what
+  the members share with a [credential](../spaces/reading.md), and it writes its owner's
+  records. The scope it adds is `space:<NSID>?authority=*&collection=*`. Name the types your
+  own tools make shared spaces with and no others: nobody sees a consent page for a machine's
+  session, so the type is the only bound on which shared spaces it can enter.
 - The session lasts as a confidential client's does (91 days without a refresh, two years in
   all), not a public client's 14 days: a machine whose session ran out can't send its owner to
   a browser.
