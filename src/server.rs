@@ -122,6 +122,10 @@ pub struct Config {
     /// their own host signed in (`--token-exchange-client-origin`), each as
     /// `https://<host>`. Empty: only the built-in machine client may.
     pub token_exchange_client_origins: Vec<String>,
+    /// Space types a machine's session reaches under any authority
+    /// (`--machine-space-type`), on top of its owner's own spaces. Empty:
+    /// a machine reads and writes only in the spaces its owner governs.
+    pub machine_space_types: Vec<String>,
     /// Where a sign-in provider's redirect is passed on when another
     /// service started the sign-in (`--federated-callback-relay`), by
     /// provider id.
@@ -360,6 +364,7 @@ impl Default for Config {
             invite_required: false,
             token_exchange_providers: Vec::new(),
             token_exchange_client_origins: Vec::new(),
+            machine_space_types: Vec::new(),
             callback_relays: Default::default(),
             sign_in_tickets: false,
             registered_clients: Default::default(),
