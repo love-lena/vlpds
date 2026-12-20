@@ -21,6 +21,11 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/xrpc/com.atproto.memberspace.putMembers", post(put_members))
         .route("/xrpc/com.atproto.memberspace.removeMembers", post(remove_members))
         .route("/xrpc/com.atproto.memberspace.listMembers", get(list_members))
+        .route("/xrpc/vlpds.space.listMemberships", get(list_memberships))
+}
+
+pub fn internal_routes() -> Router<Arc<App>> {
+    Router::new().route("/internal/v1/space/memberships", get(internal_memberships))
 }
 
 fn req_policy(v: &J) -> XResult<Policy> {
@@ -470,5 +475,127 @@ async fn list_members(State(app): AppState, Auth(creds): Auth, Query(q): Query<L
         out["cursor"] = last["did"].clone();
     }
     out["members"] = J::Array(members);
+    Ok(Json(out))
+}
+
+/// Spaces one node looks through for a listMemberships: each costs a read
+/// of one member row, so the call is bounded rather than the cluster.
+const MEMBERSHIP_SPACES_PER_NODE: usize = 10_000;
+
+#[derive(Clone, serde::Serialize, Deserialize)]
+struct Membership {
+    space: String,
+    read: bool,
+    write: bool,
+}
+
+/// One node's half of listMemberships: of the member-list spaces its shards
+/// govern, those with `did` on the list.
+#[derive(Default, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalMemberships {
+    owned: Vec<vlsync_store::slots::ShardId>,
+    memberships: Vec<Membership>,
+    truncated: bool,
+}
+
+async fn local_memberships(app: &App, did: &str, space_type: Option<&str>) -> XResult<LocalMemberships> {
+    let layout = app.partitions.layout();
+    let mut out = LocalMemberships::default();
+    let opts = slatedb::config::ScanOptions::default();
+    let mut looked = 0;
+    for p in app.partitions.owned() {
+        out.owned.push(p.id);
+        // a split's children hold the parent's rows until they're swept
+        let range = layout.range_of(p.id);
+        let ours = |k: &[u8]| vlsync_store::keys::key_slot(k).is_some_and(|s| range.is_none_or(|r| r.contains(s)));
+        let mut scan =
+            state::FamilyScan::new(p.db.as_ref(), state::TableStarts::of(&p.db), state::SPACE_FAMILY, None, &opts)
+                .await
+                .map_err(XrpcError::from_err)?;
+        while let Some(kv) = scan.next().await.map_err(XrpcError::from_err)? {
+            if !ours(&kv.key) {
+                continue;
+            }
+            let Ok(row) = SpaceRow::decode(&kv.value) else { continue };
+            // only a memberspace's list is consulted (another's is left over)
+            if !row.live() || !row.policy.is_memberspace() {
+                continue;
+            }
+            let Ok(space) = Space::parse(&row.uri) else { continue };
+            if space.authority == did || space_type.is_some_and(|t| t != space.space_type) {
+                continue;
+            }
+            if looked >= MEMBERSHIP_SPACES_PER_NODE {
+                out.truncated = true;
+                break;
+            }
+            looked += 1;
+            let key = state::space_member_key(&space.authority, &space.sid, did);
+            let Some(v) = p.db.get(key).await.map_err(XrpcError::from_err)? else { continue };
+            let Ok(m) = MemberRow::decode(&v) else { continue };
+            out.memberships.push(Membership { space: row.uri, read: m.read, write: m.write });
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MembershipsQ {
+    did: Option<String>,
+    space_type: Option<String>,
+}
+
+async fn internal_memberships(
+    State(app): AppState,
+    headers: HeaderMap,
+    Query(q): Query<MembershipsQ>,
+) -> XResult<Json<LocalMemberships>> {
+    super::internal::check(&app, &headers)?;
+    spaces(&app)?;
+    let did = q.did.as_deref().ok_or_else(|| XrpcError::bad("InvalidRequest", "did is required"))?;
+    Ok(Json(local_memberships(&app, did, q.space_type.as_deref()).await?))
+}
+
+/// A vlpds extension: the member-list spaces governed in this cluster that
+/// have the caller on their list, with the caller's access in each. The
+/// reference has no such call: `listSpaces` lists the spaces an account
+/// governs or has written in, so a member who has yet to write learns of a
+/// space only by being told its URI. Only an authority's host knows its
+/// lists, so this answers for the spaces hosted here and no others. OAuth
+/// only, with `read_self` on the spaces it lists, as `listSpaces` asks.
+async fn list_memberships(State(app): AppState, Auth(creds): Auth, Query(q): Query<MembershipsQ>) -> XResult<Json<J>> {
+    spaces(&app)?;
+    if q.space_type.as_deref().is_some_and(|t| !vlatproto::syntax::valid_nsid(t)) {
+        return Err(XrpcError::bad("InvalidRequest", "spaceType must be an NSID"));
+    }
+    let target = crate::oauth::scopes::SpaceTarget {
+        space_type: q.space_type.as_deref().unwrap_or("*"),
+        authority: "*",
+        skey: "*",
+    };
+    creds.need_space(&target, SpaceAccess::ReadSelf)?;
+    super::authn::check_space_read_account(&creds)?;
+    let did = creds.user_did()?.to_string();
+    let mine = local_memberships(&app, &did, q.space_type.as_deref()).await?;
+    let mut query = vec![("did", did.clone())];
+    if let Some(t) = &q.space_type {
+        query.push(("spaceType", t.clone()));
+    }
+    let g = super::internal::gather(&app, "/internal/v1/space/memberships", &query).await;
+    let mut truncated = mine.truncated;
+    let mut memberships = mine.memberships;
+    for r in g.replies {
+        let Ok(l) = serde_json::from_value::<LocalMemberships>(r.body) else { continue };
+        truncated |= l.truncated;
+        memberships.extend(l.memberships);
+    }
+    memberships.sort_by(|a, b| a.space.cmp(&b.space));
+    memberships.dedup_by(|a, b| a.space == b.space);
+    let mut out = json!({"memberships": memberships});
+    if truncated {
+        out["truncated"] = json!(true);
+    }
     Ok(Json(out))
 }

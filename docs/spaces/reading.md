@@ -81,6 +81,17 @@ and with `publishMembers` a `com.atproto.memberspace.member` record per member, 
 config they mirror, and readers sync them like any record. Only the space host writes them: a direct
 write of either collection in any repo gets 400.
 
+### Finding the spaces you were added to
+
+Nothing in the reference tells a member that they are one: `listSpaces` lists the spaces an account
+governs or has written in, so a new member learns of a space only by being given its URI. vlpds
+adds `GET /xrpc/vlpds.space.listMemberships`, over OAuth with `read_self` (optionally
+`?spaceType=`). It answers `{"memberships": [{"space", "read", "write"}]}`: every live `memberspace`
+governed in this cluster that has the caller on its list, in URI order, without the spaces the
+caller governs. Only a space's own host knows its list, so a space governed elsewhere is not there.
+Each node reads one member row per member-list space it governs, up to 10,000 spaces a node; past
+that the answer carries `"truncated": true`.
+
 ## OAuth only
 
 | Session | Space reads and writes | `getDelegationToken` |

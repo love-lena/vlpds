@@ -45,7 +45,7 @@ Nothing is proxied to another host.
 | Credentials | `space.getDelegationToken`, `authorizeSpaceSync`, `notifyCredentialsRevoked` |
 | Space host | `space.createSpace`, `getSpace`, `updateSpace`, `deleteSpace`, `removeWriter`, `memberspace.putMembers`, `removeMembers`, `listMembers`, and `space.notifyRepoUpdate`, `listWriters` |
 | Migration | `space.importRepo`, `exportSpaceMeta`, `importSpaceMeta` |
-| vlpds only | operator reads (`vlpds.admin.getSpaceRepo`, `listSpaceRecords`, `getSpaceRecord`), `vlpds.admin.checkSpace`, space takedowns |
+| vlpds only | operator reads (`vlpds.admin.getSpaceRepo`, `listSpaceRecords`, `getSpaceRecord`), `vlpds.admin.checkSpace`, space takedowns, and `vlpds.space.listMemberships` for an account |
 
 A method under `com.atproto.space.*` or a policy's namespace (`com.atproto.memberspace.*`,
 `managedspace.*`, `personalspace.*`) that a PDS doesn't serve (`notifySpaceUpdate`, `confirmRegistration` and

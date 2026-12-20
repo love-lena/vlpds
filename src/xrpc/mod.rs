@@ -324,7 +324,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(internal::routes())
         .merge(space_ops::internal_routes())
         .merge(match app.config.spaces {
-            true => space::internal_routes(),
+            true => space::internal_routes().merge(space_policy::internal_routes()),
             false => Router::new(),
         })
         .merge(crate::profiling::routes())
