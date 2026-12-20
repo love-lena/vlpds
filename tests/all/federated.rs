@@ -2493,3 +2493,77 @@ async fn a_machines_session_reaches_a_shared_space_of_a_named_type() {
     let cred = machine_credential(&plain, &mkey, &maccess, &Holder::new(), &space).await;
     assert_eq!((cred.status, &cred.body["error"]), (403, &json!("ScopeMissingError")), "{}", cred.body);
 }
+
+/// `vlpds.space.listMemberships` tells an account which member-list spaces
+/// here have it on their list, before it has written in any: with its access
+/// in each, without the spaces it governs itself, and no longer once it is
+/// taken off the list or the space is deleted. An account on no list gets
+/// an empty answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_account_lists_the_spaces_it_was_added_to() {
+    let (team, other) = ("com.example.team", "com.example.other");
+    let s = spawn_with(|c| {
+        c.sign_in_tickets = true;
+        c.spaces = true;
+    })
+    .await;
+    let owner = create_account(&s, "mem1").await;
+    let member = create_account(&s, "mem2").await;
+    let outsider = create_account(&s, "mem3").await;
+    let (okey, oaccess) = machine_session(&s, &owner.did).await;
+    let (mkey, maccess) = machine_session(&s, &member.did).await;
+    let (xkey, xaccess) = machine_session(&s, &outsider.did).await;
+
+    // the owner's spaces: two with the member on the list (one read-only), one without
+    let mut spaces = Vec::new();
+    for (kind, skey, write) in [(team, "ours", Some(true)), (other, "theirs", Some(false)), (team, "mine", None)] {
+        let asked = json!({"spaceType": kind, "skey": skey, "policy": {"$type": "com.atproto.memberspace.policy"}});
+        let made = xrpc_dpop(&s, &okey, &oaccess, "POST", "com.atproto.space.createSpace", Some(asked)).await;
+        assert_eq!(made.status, 200, "{}", made.body);
+        let space = made.body["space"].as_str().unwrap().to_string();
+        if let Some(write) = write {
+            let members = json!({"space": space, "members": [{"did": member.did, "read": true, "write": write}]});
+            let put = xrpc_dpop(&s, &okey, &oaccess, "POST", "com.atproto.memberspace.putMembers", Some(members)).await;
+            assert_eq!(put.status, 200, "{}", put.body);
+        }
+        spaces.push(space);
+    }
+    // and one the member governs itself, with the owner on its list
+    let asked = json!({"spaceType": team, "skey": "own", "policy": {"$type": "com.atproto.memberspace.policy"}});
+    let made = xrpc_dpop(&s, &mkey, &maccess, "POST", "com.atproto.space.createSpace", Some(asked)).await;
+    let own = made.body["space"].as_str().unwrap().to_string();
+    let members = json!({"space": own, "members": [{"did": owner.did, "read": true, "write": true}]});
+    let put = xrpc_dpop(&s, &mkey, &maccess, "POST", "com.atproto.memberspace.putMembers", Some(members)).await;
+    assert_eq!(put.status, 200, "{}", put.body);
+
+    let list = "vlpds.space.listMemberships";
+    let r = xrpc_dpop(&s, &mkey, &maccess, "GET", list, None).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let mut want = vec![
+        json!({"space": spaces[0], "read": true, "write": true}),
+        json!({"space": spaces[1], "read": true, "write": false}),
+    ];
+    want.sort_by(|a, b| a["space"].as_str().cmp(&b["space"].as_str()));
+    assert_eq!(r.body, json!({"memberships": want}));
+
+    let r = xrpc_dpop(&s, &mkey, &maccess, "GET", &format!("{list}?spaceType={team}"), None).await;
+    assert_eq!(r.body, json!({"memberships": [{"space": spaces[0], "read": true, "write": true}]}), "{}", r.status);
+    let r = xrpc_dpop(&s, &okey, &oaccess, "GET", list, None).await;
+    assert_eq!(r.body, json!({"memberships": [{"space": own, "read": true, "write": true}]}), "{}", r.status);
+    let r = xrpc_dpop(&s, &xkey, &xaccess, "GET", list, None).await;
+    assert_eq!((r.status, &r.body), (200, &json!({"memberships": []})));
+    let r = xrpc_dpop(&s, &mkey, &maccess, "GET", &format!("{list}?spaceType=nope"), None).await;
+    assert_eq!((r.status, &r.body["error"]), (400, &json!("InvalidRequest")), "{}", r.body);
+    let r = s.http.get(format!("{}/xrpc/{list}", s.base)).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+
+    // taken off one list, and the other space deleted: neither is listed
+    let gone = json!({"space": spaces[0], "dids": [member.did]});
+    let rm = xrpc_dpop(&s, &okey, &oaccess, "POST", "com.atproto.memberspace.removeMembers", Some(gone)).await;
+    assert_eq!(rm.status, 200, "{}", rm.body);
+    let del = json!({"space": spaces[1]});
+    let rm = xrpc_dpop(&s, &okey, &oaccess, "POST", "com.atproto.space.deleteSpace", Some(del)).await;
+    assert_eq!(rm.status, 200, "{}", rm.body);
+    let r = xrpc_dpop(&s, &mkey, &maccess, "GET", list, None).await;
+    assert_eq!((r.status, &r.body), (200, &json!({"memberships": []})));
+}
