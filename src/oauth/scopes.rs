@@ -829,6 +829,10 @@ impl Permission {
         matches!(self, Permission::Repo { collection, action }
             if action.iter().any(|a| a == act) && collection.iter().any(|c| c == "*" || c == coll))
     }
+    pub fn names_repo(&self, coll: &str, act: &str) -> bool {
+        self.matches_repo(coll, act)
+            && matches!(self, Permission::Repo { collection, .. } if collection.iter().any(|c| c == coll))
+    }
     pub fn matches_rpc(&self, l: &str, a: &str) -> bool {
         matches!(self, Permission::Rpc { aud, lxm }
             if (aud == "*" || aud == a) && lxm.iter().any(|x| x == "*" || x == l))
@@ -976,6 +980,12 @@ impl ScopeSet {
 
     pub fn allows_repo(&self, collection: &str, action: &str) -> bool {
         self.generic || self.perms.iter().any(|p| p.matches_repo(collection, action))
+    }
+
+    /// Whether a permission names `collection` itself for `action`: `repo:*`
+    /// and `transition:generic` allow it but don't name it.
+    pub fn names_repo(&self, collection: &str, action: &str) -> bool {
+        self.perms.iter().any(|p| p.names_repo(collection, action))
     }
 
     pub fn allows_rpc(&self, lxm: &str, aud: &str) -> bool {
