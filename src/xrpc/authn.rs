@@ -288,6 +288,29 @@ impl Credentials {
         })
     }
 
+    /// [`Self::need_repo`], and for an append-only collection
+    /// (`--append-only-collection`) a create alone, under a scope that names
+    /// the collection.
+    pub fn need_repo_write(&self, append_only: &[String], collection: &str, action: &str) -> XResult<()> {
+        self.need_repo(collection, action)?;
+        if !append_only.iter().any(|c| c == collection) {
+            return Ok(());
+        }
+        if action != "create" {
+            return Err(append_only_refused(collection));
+        }
+        let named = match self {
+            Credentials::OAuth { scopes, .. } => scopes.names_repo(collection, action),
+            Credentials::AppPassword { scopes: Some(scopes), .. } => scopes.names_repo(collection, action),
+            _ => false,
+        };
+        if named {
+            return Ok(());
+        }
+        let credential = if matches!(self, Credentials::OAuth { .. }) { "oauth" } else { "session" };
+        Err(scope_refused(credential, &format!("repo:{collection}?action={action}")))
+    }
+
     pub fn need_rpc(&self, lxm: &str, aud: &str) -> XResult<()> {
         let base = self.base_rpc(lxm, aud);
         // the reference pipethrough's answer to a non-privileged app password
@@ -332,6 +355,14 @@ pub fn scope_refused(credential: &str, scope: &str) -> XrpcError {
         status: StatusCode::FORBIDDEN,
         error: "ScopeMissingError".into(),
         message: format!("Missing required scope \"{scope}\""),
+    }
+}
+
+pub fn append_only_refused(collection: &str) -> XrpcError {
+    XrpcError {
+        status: StatusCode::FORBIDDEN,
+        error: "AppendOnlyCollection".into(),
+        message: format!("Records in {collection} can be added, not changed or deleted"),
     }
 }
 

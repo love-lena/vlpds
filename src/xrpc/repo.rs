@@ -281,11 +281,32 @@ impl<'a> CreateRecordIn<'a> {
     }
 }
 
+const MAX_APPEND_ONLY_COLLECTIONS: usize = 8;
+
+/// `--append-only-collection`: each value a collection's NSID.
+pub fn append_only_collections(values: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for v in values.iter().map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        if !crate::oauth::scopes::is_nsid(v) {
+            return Err(format!(
+                "--append-only-collection \"{v}\": expected a collection's NSID, like com.example.log"
+            ));
+        }
+        if !out.iter().any(|o| o == v) {
+            out.push(v.to_string());
+        }
+    }
+    if out.len() > MAX_APPEND_ONLY_COLLECTIONS {
+        return Err(format!("--append-only-collection: at most {MAX_APPEND_ONLY_COLLECTIONS} collections"));
+    }
+    Ok(out)
+}
+
 async fn create_record(State(app): AppState, Auth(creds): Auth, body: RecordBody) -> XResult<Json<J>> {
     let mut inp = CreateRecordIn::from_tree(body.parse()?)?;
     crate::ratelimit::check_repo_write(creds.did(), crate::ratelimit::CREATE_POINTS)?;
     let did = authed_repo(&app, &creds, &inp.repo).await?;
-    creds.need_repo(&inp.collection, "create")?;
+    creds.need_repo_write(&app.config.append_only_collections, &inp.collection, "create")?;
     check_path(&inp.collection, inp.rkey.as_deref())?;
     check_rkey_slur(inp.rkey.as_deref())?;
     let rkey = inp.rkey.unwrap_or_else(|| app.tids.next().to_string());
@@ -361,8 +382,8 @@ async fn put_record(State(app): AppState, Auth(creds): Auth, body: RecordBody) -
     let mut inp = PutRecordIn::from_tree(body.parse()?)?;
     crate::ratelimit::check_repo_write(creds.did(), crate::ratelimit::UPDATE_POINTS)?;
     let did = authed_repo(&app, &creds, &inp.repo).await?;
-    creds.need_repo(&inp.collection, "create")?;
-    creds.need_repo(&inp.collection, "update")?;
+    creds.need_repo_write(&app.config.append_only_collections, &inp.collection, "create")?;
+    creds.need_repo_write(&app.config.append_only_collections, &inp.collection, "update")?;
     check_path(&inp.collection, Some(&inp.rkey))?;
     check_rkey_slur(Some(&inp.rkey))?;
     let schema = crate::lexicon::resolve_record_schema(&app, &inp.collection, inp.validate).await;
@@ -414,7 +435,7 @@ struct DeleteRecordIn {
 async fn delete_record(State(app): AppState, Auth(creds): Auth, Json(inp): Json<DeleteRecordIn>) -> XResult<Json<J>> {
     crate::ratelimit::check_repo_write(creds.did(), crate::ratelimit::DELETE_POINTS)?;
     let did = authed_repo(&app, &creds, &inp.repo).await?;
-    creds.need_repo(&inp.collection, "delete")?;
+    creds.need_repo_write(&app.config.append_only_collections, &inp.collection, "delete")?;
     check_path(&inp.collection, Some(&inp.rkey))?;
     let swap = parse_cid_opt(&inp.swap_commit)?;
     let swap_record = parse_cid_opt(&inp.swap_record)?.map(Some);
@@ -487,7 +508,7 @@ async fn apply_writes(State(app): AppState, Auth(creds): Auth, body: RecordBody)
             UPDATE => "update",
             _ => "delete",
         };
-        creds.need_repo(&collection, action)?;
+        creds.need_repo_write(&app.config.append_only_collections, &collection, action)?;
         check_path(&collection, rkey.as_deref())?;
         if action != "delete" {
             check_rkey_slur(rkey.as_deref())?;
@@ -754,8 +775,16 @@ async fn describe_repo(State(app): AppState, Query(q): Query<RepoQ>) -> XResult<
 async fn import_repo(State(app): AppState, Auth(creds): Auth, headers: HeaderMap, body: Body) -> XResult<StatusCode> {
     let did = creds.user_did()?.to_string();
     creds.need_account("repo", "manage")?;
-    if super::server::is_takendown_account(&app.account(&did).await?) {
+    let acct = app.account(&did).await?;
+    if super::server::is_takendown_account(&acct) {
         return Err(super::takedown_error());
+    }
+    // an import replaces every record of the repo
+    if !app.config.append_only_collections.is_empty() {
+        let held = list_collections(&app, &did, acct.repo_gen).await?;
+        if let Some(c) = held.iter().find(|c| app.config.append_only_collections.contains(c)) {
+            return Err(super::authn::append_only_refused(c));
+        }
     }
     super::staged_import::import(&app, &did, body, &headers).await?;
     Ok(StatusCode::OK)

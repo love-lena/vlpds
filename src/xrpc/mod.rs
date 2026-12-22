@@ -52,6 +52,7 @@ mod webui;
 pub use account_stats::{export_account_totals, scan_totals, totals, totals_loading};
 pub use blobs::spawn_blob_gc;
 pub use import_budget::ImportBudget;
+pub use repo::append_only_collections;
 pub use repo::DEFAULT_MAX_IMPORT_BYTES;
 pub use repo::{parse_import, ImportedRecord};
 pub(crate) use server::SEC;
