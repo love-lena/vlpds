@@ -96,6 +96,25 @@ when an OAuth grant is made and an app password has no such step. "Read only" is
 only. The AppView's `rpc:*` also covers its few writes (mutes, saved feeds, marking notifications seen),
 because the scope syntax can't tell a query from a procedure.
 
+### Append-only collections
+
+Scopes only grant, so no scope says "everything but this collection". `--append-only-collection <NSID>`
+(`VLPDS_APPEND_ONLY_COLLECTIONS`, off by default) covers the case where that's needed: a program that
+writes to its own repo while something else keeps its log there, and the program must not touch the log.
+In such a collection, on every repo of the server:
+
+- A record can be created and then never changed or deleted. `putRecord`, `deleteRecord` and those writes
+  in `applyWrites` answer 403 `AppendOnlyCollection`, whatever the credential.
+- Creating one takes a credential whose scope names the collection, such as an app password with
+  `repo:com.example.log.entry?action=create`. A full session, an app password with no scopes, `repo:*`
+  and `transition:generic` are refused.
+- `importRepo` is refused for a repo that holds such records, because an import replaces every record.
+  A repo without them can still be imported, with whatever records its CAR has.
+
+Deleting the account still deletes the repo. A full session can still make the scoped password, so keep
+that one away from the program too. The rule is checked when a request arrives, so it covers what
+clients do, not what an operator with the bucket can do.
+
 ## The OAuth flow
 
 ```steps

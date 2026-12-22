@@ -126,6 +126,9 @@ pub struct Config {
     /// (`--machine-space-type`), on top of its owner's own spaces. Empty:
     /// a machine reads and writes only in the spaces its owner governs.
     pub machine_space_types: Vec<String>,
+    /// Collections whose records can be added but not changed or deleted
+    /// (`--append-only-collection`). Empty: no collection is special.
+    pub append_only_collections: Vec<String>,
     /// Where a sign-in provider's redirect is passed on when another
     /// service started the sign-in (`--federated-callback-relay`), by
     /// provider id.
@@ -371,6 +374,7 @@ impl Default for Config {
             token_exchange_providers: Vec::new(),
             token_exchange_client_origins: Vec::new(),
             machine_space_types: Vec::new(),
+            append_only_collections: Vec::new(),
             callback_relays: Default::default(),
             sign_in_tickets: false,
             registered_clients: Default::default(),

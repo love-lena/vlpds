@@ -785,6 +785,15 @@ struct Args {
     /// comma-separate for more, at most 8.
     #[arg(long, env = "VLPDS_MACHINE_SPACE_TYPES", value_delimiter = ',')]
     machine_space_type: Vec<String>,
+    /// A collection (an NSID) whose records can be added but never changed
+    /// or deleted, for a log an account's own tools must not rewrite. Adding
+    /// one takes a credential whose scope names the collection
+    /// (`repo:<NSID>?action=create`): a full session, `repo:*` and
+    /// `transition:generic` are refused. A repo that holds such records
+    /// takes no com.atproto.repo.importRepo. Repeat or comma-separate for
+    /// more, at most 8.
+    #[arg(long, env = "VLPDS_APPEND_ONLY_COLLECTIONS", value_delimiter = ',')]
+    append_only_collection: Vec<String>,
     /// Pass a sign-in provider's redirect on to another service that
     /// started the sign-in itself, as `<provider id>=<https address>`: a
     /// redirect to /oauth/federated/callback/<provider id> whose `state`
@@ -1761,6 +1770,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
         token_exchange_client_origins: vlpds::oauth::client::exchange_origins(&args.token_exchange_client_origin)
             .map_err(|e| anyhow::anyhow!(e))?,
         machine_space_types: vlpds::oauth::client::machine_space_types(&args.machine_space_type)
+            .map_err(|e| anyhow::anyhow!(e))?,
+        append_only_collections: vlpds::xrpc::append_only_collections(&args.append_only_collection)
             .map_err(|e| anyhow::anyhow!(e))?,
         callback_relays: vlpds::federated::callback_relays(&args.federated_callback_relay)
             .map_err(|e| anyhow::anyhow!(e))?,

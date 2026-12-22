@@ -25,6 +25,7 @@ mod admin_proxy;
 mod admin_signin;
 mod api_mail;
 mod app_passwords;
+mod append_only;
 mod auth;
 mod auth_caches;
 mod backlinks;
