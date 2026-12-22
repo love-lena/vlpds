@@ -817,6 +817,34 @@ struct Args {
     /// comma-separate for more, at most 8.
     #[arg(long, env = "VLPDS_OAUTH_CLIENT_ORIGINS", value_delimiter = ',')]
     oauth_client_origin: Vec<String>,
+    /// Domains (comma-separated) whose names may resolve to private
+    /// addresses, for servers that reach each other inside one private
+    /// network: `net.example.com` covers every name under it, not the name
+    /// itself. It covers what this server fetches because someone named it:
+    /// other servers' DID documents and services, handles, and OAuth
+    /// clients' documents (so a host there needs no --oauth-client-origin).
+    /// https and valid certificates are asked for as ever, and IP literals,
+    /// loopback and link-local addresses stay refused. At least three
+    /// labels. Whoever can add a name under the domain can point this
+    /// server at an address in the network, so name one you control.
+    #[arg(long, env = "VLPDS_PRIVATE_SUFFIXES", value_delimiter = ',')]
+    private_suffix: Vec<String>,
+    /// Which record types the OAuth clients of one domain may ask to write,
+    /// as `<domain>=<types>`: with `net.example.com=com.example.net`, a
+    /// client at `k7f2m.net.example.com` gets types under
+    /// `com.example.net.k7f2m.`, blobs, and nothing else. For a domain whose
+    /// hosts have different owners, each with apps of its own. Such a client
+    /// asking only who someone is (`atproto`) needs no consent page.
+    #[arg(long, env = "VLPDS_OAUTH_CLIENT_TYPES")]
+    oauth_client_types: Option<String>,
+    /// The one way people sign in here: a sign-in provider's id. Someone an
+    /// app sends here goes straight to the provider, with no page of this
+    /// server's before it, and a first sign-in makes the account from the
+    /// address the provider vouches for (where the provider allows sign-up
+    /// that way). The sign-in page is shown only to say what went wrong.
+    /// Allowing an app still asks.
+    #[arg(long, env = "VLPDS_SIGN_IN_ONLY_PROVIDER")]
+    sign_in_only_provider: Option<String>,
     /// Sign-in tickets: an admin caller may mint a ticket for an account
     /// (vlpds.admin.createSignInTicket, audited), and a machine exchanges
     /// it once, within 5 minutes, for an OAuth session of that account at
@@ -1290,6 +1318,8 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     read_secret_files(&mut args)?;
+    vlatproto::did_resolver::set_private_suffixes(&args.private_suffix)
+        .map_err(|e| anyhow::anyhow!("--private-suffix: {e}"))?;
     vlpds::config_report::record(vlpds::config_report::from_matches(&cmd, &matches, |id| effective_secret(&args, id)));
     init_logging(args.log_format)?;
     #[cfg(feature = "jemalloc")]
@@ -1717,6 +1747,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
         plc_url: args.plc_url.clone(),
         plc: plc_config(&args)?,
         invite_required: args.invite_required,
+        client_types: match &args.oauth_client_types {
+            Some(v) => Some(vlpds::oauth::client::ClientTypes::parse(v).map_err(|e| anyhow::anyhow!(e))?),
+            None => None,
+        },
+        only_provider: args.sign_in_only_provider.clone().filter(|p| !p.trim().is_empty()),
         token_exchange_providers: args
             .token_exchange_provider
             .iter()

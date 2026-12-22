@@ -1045,7 +1045,20 @@ async fn finish(
         Ok(Some(x)) => x,
         Ok(None) if p.signup != cfg::Signup::Off && st.purpose == "sign_in" => {
             count("unknown_identity");
-            return signup_ticket(app, headers, &p, &st, &id).await;
+            // the one way in: the account is made as a machine's first
+            // exchange makes it, and the form is for when that can't be
+            let made = match app.config.only_provider.as_deref() == Some(p.id.as_str()) {
+                true => token_signup(app, &p, &id).await,
+                false => return signup_ticket(app, headers, &p, &st, &id).await,
+            };
+            match made {
+                Ok(_) => match resolve(app, &id).await {
+                    Ok(Some(x)) => x,
+                    _ => return page(app, StatusCode::INTERNAL_SERVER_ERROR, "Please try again."),
+                },
+                Err(e) if e.status.is_server_error() => return page(app, e.status, &e.message),
+                Err(_) => return signup_ticket(app, headers, &p, &st, &id).await,
+            }
         }
         Ok(None) => {
             count("unknown_identity");

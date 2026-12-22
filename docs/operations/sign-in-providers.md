@@ -340,6 +340,15 @@ recycled corporate address, an unverified one, a tenant admin who set it). Match
 let whoever controls it at *any* provider take the account. So the only link is one made by the
 signed-in owner, and the email stored with an identity is just a label.
 
+## One provider and no sign-in page
+
+`--sign-in-only-provider <id>` (`VLPDS_SIGN_IN_ONLY_PROVIDER`) is for a server where one provider is the
+only way in. Someone an app sends to sign in goes on to the provider without a page of this server's
+in between, and someone who has signed in from this browser before goes straight to what the app asks
+for. A first sign-in makes the account from the address the provider vouches for, by the same rules as
+an exchanged token's (the provider's `signup` and `trustEmail`, invites); where those rules say no, the
+sign-up form is shown as before. Allowing an app still asks. The flag changes where people are sent, not what the server accepts.
+
 ## Signing a machine in with the provider's token
 
 A machine with no browser can't walk the sign-in flow. Where its owner has already signed in to

@@ -233,3 +233,8 @@ sha3 = "0.11"
 # differential tests (tests/all/differential_shrike.rs): a second atproto
 # implementation (DAG-CBOR, CID, CAR, MST, proofs, crypto, syntax, lexicon)
 shrike = { version = "=0.7.0", default-features = false, features = ["syntax", "cbor", "crypto", "mst", "repo", "car", "lexicon"] }
+
+# vlatproto with names under --private-suffix let through to private addresses
+# (did_resolver::set_private_suffixes), until upstream has it
+[patch."https://github.com/jazware/vlatproto"]
+vlatproto = { path = "vendor/vlatproto" }

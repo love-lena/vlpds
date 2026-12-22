@@ -728,6 +728,70 @@ pub fn machine_scope(spaces: bool, shared: &[String]) -> String {
     scope
 }
 
+/// What the OAuth clients of one domain may ask for
+/// (`--oauth-client-types`): a client at `<name>.<domain>` writes record
+/// types under `<types>.<name>` and no others.
+///
+/// It is for a domain whose hosts belong to different owners, each serving
+/// apps of its own. A person's grant names an app's record types, and
+/// nothing in atproto says which types an app may name: without this, one
+/// owner's app could ask to write another's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientTypes {
+    domain: String,
+    types: String,
+}
+
+impl ClientTypes {
+    /// `<domain>=<types>`: `net.example.com=com.example.net`.
+    pub fn parse(value: &str) -> Result<ClientTypes, String> {
+        let bad = |why: &str| format!("--oauth-client-types \"{value}\": {why}");
+        let (domain, types) = value.trim().split_once('=').ok_or_else(|| bad("expected <domain>=<types>"))?;
+        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+        if domain.split('.').count() < 2 || !vlatproto::syntax::valid_handle(&domain) {
+            return Err(bad("the domain is a name such as net.example.com"));
+        }
+        // whole as an NSID once a host's name and a type's are on it
+        if types.ends_with('.') || !crate::oauth::scopes::is_nsid(&format!("{types}.a.b")) {
+            return Err(bad("the types are the start of an NSID, such as com.example.net"));
+        }
+        Ok(ClientTypes { domain, types: types.to_string() })
+    }
+
+    /// The start of every record type `client_id` may ask for. None: the
+    /// client is not under the domain, and nothing here is said of it.
+    fn prefix(&self, client_id: &str) -> Option<String> {
+        let url = reqwest::Url::parse(client_id).ok()?;
+        let name = url.host_str()?.strip_suffix(&self.domain)?.strip_suffix('.')?;
+        // a deeper name reads the other way round in an NSID
+        let name = name.split('.').rev().collect::<Vec<_>>().join(".");
+        Some(format!("{}.{name}.", self.types))
+    }
+
+    /// Whether `client_id` is a client of the domain's.
+    pub fn covers(&self, client_id: &str) -> bool {
+        self.prefix(client_id).is_some()
+    }
+
+    /// Whether `client_id` may ask for `scope`, one of a request's. A client
+    /// under the domain gets `atproto`, blobs (they go nowhere without a
+    /// record that names them) and its own record types. Everything wider,
+    /// and what can't be told from the scope alone (`include:`), is refused.
+    pub fn allows(&self, client_id: &str, scope: &str) -> bool {
+        use crate::oauth::scopes::Permission;
+        let Some(prefix) = self.prefix(client_id) else { return true };
+        match Permission::parse(scope) {
+            Some(Permission::Repo { collection, .. }) => {
+                !collection.is_empty()
+                    && collection.iter().all(|c| c.strip_prefix(&prefix).is_some_and(|rest| !rest.is_empty()))
+            }
+            Some(Permission::Blob { .. }) => true,
+            Some(_) => false,
+            None => scope == "atproto",
+        }
+    }
+}
+
 /// `--machine-space-type`: each value a space type's NSID.
 pub fn machine_space_types(values: &[String]) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
@@ -1175,6 +1239,45 @@ fn validate_metadata(client_id: &str, md: J, loopback: bool, dev_mode: bool) -> 
 mod tests {
     use super::*;
     use p256::elliptic_curve::Generate;
+
+    #[test]
+    fn a_client_of_the_domain_asks_for_its_own_types_only() {
+        let t = ClientTypes::parse("net.example.com=com.example.net").unwrap();
+        let app = "https://k7f2m.net.example.com/apps/notes/client.json";
+        for ok in [
+            "atproto",
+            "repo:com.example.net.k7f2m.note",
+            "repo:com.example.net.k7f2m.notes.page?action=create&action=update",
+            "repo?collection=com.example.net.k7f2m.note&collection=com.example.net.k7f2m.tag",
+            "blob:image/*",
+        ] {
+            assert!(t.allows(app, ok), "{ok}");
+        }
+        for refused in [
+            "repo:com.example.net.q3x9d.note",
+            "repo:com.example.net.k7f2mm.note",
+            "repo?collection=com.example.net.k7f2m.note&collection=com.example.net.q3x9d.note",
+            "repo:com.example.shared.note",
+            "repo:*",
+            "transition:generic",
+            "transition:email",
+            "account:email",
+            "identity:*",
+            "include:com.example.net.k7f2m.all",
+            "rpc:com.example.net.k7f2m.get?aud=*",
+        ] {
+            assert!(!t.allows(app, refused), "{refused}");
+        }
+        assert!(t.covers(app));
+        // other clients are not its business, a name that only ends alike among them
+        for other in ["https://app.elsewhere.org/client.json", "https://evilnet.example.com/c.json", "http://localhost"] {
+            assert!(t.allows(other, "transition:generic"), "{other}");
+            assert!(!t.covers(other), "{other}");
+        }
+        for bad in ["net.example.com", "com=com.example", "net.example.com=", "net.example.com=com.example.", "a b=com.example"] {
+            assert!(ClientTypes::parse(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn first_party_client_validates() {
