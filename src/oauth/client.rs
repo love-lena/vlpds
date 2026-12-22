@@ -1270,11 +1270,18 @@ mod tests {
         }
         assert!(t.covers(app));
         // other clients are not its business, a name that only ends alike among them
-        for other in ["https://app.elsewhere.org/client.json", "https://evilnet.example.com/c.json", "http://localhost"] {
+        for other in ["https://app.elsewhere.org/client.json", "https://evilnet.example.com/c.json", "http://localhost"]
+        {
             assert!(t.allows(other, "transition:generic"), "{other}");
             assert!(!t.covers(other), "{other}");
         }
-        for bad in ["net.example.com", "com=com.example", "net.example.com=", "net.example.com=com.example.", "a b=com.example"] {
+        for bad in [
+            "net.example.com",
+            "com=com.example",
+            "net.example.com=",
+            "net.example.com=com.example.",
+            "a b=com.example",
+        ] {
             assert!(ClientTypes::parse(bad).is_err(), "{bad}");
         }
     }

@@ -994,7 +994,8 @@ async fn consent_required(app: &App, flow: &Flow, did: &str) -> Result<bool, OAu
         return Ok(true);
     }
     // one of the operator's own hosts asking who this is, and nothing of theirs
-    if flow.req.params.scope == "atproto" && app.config.client_types.as_ref().is_some_and(|t| t.covers(&flow.client.id)) {
+    if flow.req.params.scope == "atproto" && app.config.client_types.as_ref().is_some_and(|t| t.covers(&flow.client.id))
+    {
         return Ok(false);
     }
     let Some(a) = store::get_authorization(app, did, &flow.client.id).await? else {
