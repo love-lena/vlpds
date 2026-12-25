@@ -677,7 +677,15 @@ async fn list_records_at(app: &App, did: &str, gen: u64, q: &ListRecordsQ, limit
         (None, _) => (prefix.clone(), end),
     };
     let order = if ascending { slatedb::IterationOrder::Ascending } else { slatedb::IterationOrder::Descending };
-    let opts = slatedb::config::ScanOptions::default().with_order(order);
+    // Without read-ahead each 4 KiB block is an object-store round trip of its own, one after the other: a page of 100
+    // records of a few KB took seconds once they were out of the memtable.
+    let opts = slatedb::config::ScanOptions {
+        read_ahead_bytes: 256 << 10,
+        max_fetch_tasks: 2,
+        cache_blocks: true,
+        ..Default::default()
+    }
+    .with_order(order);
     let takedowns = super::server::ctl(app, did).await?;
     let mut iter = p.db.scan_with_options(lo..hi, &opts).await.map_err(XrpcError::from_err)?;
     let mut out = Vec::with_capacity(limit * 512);
