@@ -370,7 +370,7 @@ impl<'a> PutRecordIn<'a> {
     }
 }
 
-fn parse_swap_record(v: &Option<Option<String>>) -> XResult<Option<Option<Cid>>> {
+pub(super) fn parse_swap_record(v: &Option<Option<String>>) -> XResult<Option<Option<Cid>>> {
     match v {
         None => Ok(None),
         Some(None) => Ok(Some(None)),

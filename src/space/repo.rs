@@ -50,13 +50,29 @@ pub enum SpaceWrite {
         blobs: Vec<Cid>,
         must_exist: bool,
         put: Option<PutScopes>,
+        swap: Swap,
     },
     /// deleteRecord of a missing record is a no-op (`must_exist` false).
     Delete {
         collection: String,
         rkey: String,
         must_exist: bool,
+        swap: Swap,
     },
+}
+
+/// `swapRecord`: what the path must hold for the write to go in. None: not
+/// asked. Some(None): no record.
+pub type Swap = Option<Option<Cid>>;
+
+fn check_swap(swap: &Swap, held: Option<Cid>) -> Result<(), SpaceError> {
+    match swap {
+        Some(want) if *want != held => Err(SpaceError::Write(WriteError::InvalidSwap(format!(
+            "record was at {}",
+            held.map(|c| c.to_string()).unwrap_or_else(|| "null".into())
+        )))),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -776,7 +792,7 @@ fn build_write(
                 }
                 (OpAction::Create, Some(PathRec { cid, blobs }), Some(bytes))
             }
-            SpaceWrite::Update { cid, bytes, blobs, must_exist, put, .. } => {
+            SpaceWrite::Update { cid, bytes, blobs, must_exist, put, swap, .. } => {
                 if prev.is_none() && must_exist {
                     return Err(SpaceError::RecordNotFound(format!("Record not found: {path}")));
                 }
@@ -784,17 +800,27 @@ fn build_write(
                 if let Some(scope) = missing {
                     return Err(SpaceError::ScopeMissing(scope));
                 }
+                // the record it already holds is let in, as by
+                // com.atproto.repo.putRecord: a retried write isn't refused
+                // over its own first try
+                let held = prev.as_ref().map(|r| r.cid);
+                if held != Some(cid) {
+                    check_swap(&swap, held)?;
+                }
                 let action = if prev.is_some() { OpAction::Update } else { OpAction::Create };
                 (action, Some(PathRec { cid, blobs }), Some(bytes))
             }
-            SpaceWrite::Delete { must_exist, .. } => {
+            SpaceWrite::Delete { must_exist, swap, .. } => {
                 if prev.is_none() {
                     if must_exist {
                         return Err(SpaceError::RecordNotFound(format!("Record not found: {path}")));
                     }
+                    // nothing to delete, whatever was expected there: a
+                    // retried delete succeeds
                     results.push(SpaceOutcome::Noop);
                     continue;
                 }
+                check_swap(&swap, prev.as_ref().map(|r| r.cid))?;
                 (OpAction::Delete, None, None)
             }
         };
@@ -1149,9 +1175,10 @@ fn publish_write(head: &SpaceHead, path: &str, want: Option<(Cid, Bytes)>) -> Re
     Ok(match (want, held) {
         (Some((cid, _)), Some(r)) if r.cid == cid => None,
         (Some((cid, bytes)), _) => {
-            Some(SpaceWrite::Update { collection, rkey, cid, bytes, blobs: Vec::new(), must_exist: false, put: None })
+            let blobs = Vec::new();
+            Some(SpaceWrite::Update { collection, rkey, cid, bytes, blobs, must_exist: false, put: None, swap: None })
         }
-        (None, Some(_)) => Some(SpaceWrite::Delete { collection, rkey, must_exist: true }),
+        (None, Some(_)) => Some(SpaceWrite::Delete { collection, rkey, must_exist: true, swap: None }),
         (None, None) => None,
     })
 }
@@ -1587,6 +1614,7 @@ mod tests {
             blobs: Vec::new(),
             must_exist,
             put: None,
+            swap: None,
         }
     }
 
@@ -1616,13 +1644,55 @@ mod tests {
         assert!(matches!(e, SpaceError::Write(WriteError::Internal(_))), "{e:?}");
         // deleteRecord of a missing record writes nothing
         let applied = Arc::new(AtomicBool::new(false));
-        let w = vec![SpaceWrite::Delete { collection: "com.example.post".into(), rkey: "b".into(), must_exist: false }];
+        let w = vec![SpaceWrite::Delete {
+            collection: "com.example.post".into(),
+            rkey: "b".into(),
+            must_exist: false,
+            swap: None,
+        }];
         assert!(write(&mut st, "did:plc:writer", sid, &uri, w, 1, &applied, Vec::new(), u64::MAX).unwrap().is_err());
         // the head's hash is the set's
         let mut want = LtHash::default();
         let c = Cid::dag_cbor(&[0xa1, 0x61, 0x61, 2]);
         want.add(&super::super::commit::element("com.example.post", "a", &c.to_string()));
         assert_eq!(st.repos[&sid].hash, want);
+    }
+
+    /// `swapRecord`: a write made from what the path held before is refused,
+    /// and with it its whole batch.
+    #[test]
+    fn swap_record() {
+        let cid = |n: u8| Cid::dag_cbor(&[0xa1, 0x61, 0x61, n]);
+        let put = |rkey: &str, n: u8, want: Swap| match update(rkey, n, false) {
+            SpaceWrite::Update { collection, rkey, cid, bytes, blobs, must_exist, put, .. } => {
+                SpaceWrite::Update { collection, rkey, cid, bytes, blobs, must_exist, put, swap: want }
+            }
+            w => w,
+        };
+        let del = |rkey: &str, want: Swap| SpaceWrite::Delete {
+            collection: "com.example.post".into(),
+            rkey: rkey.into(),
+            must_exist: false,
+            swap: want,
+        };
+        let refused = |r: Result<BuiltWrite, SpaceError>, at: &str| match r.err().unwrap() {
+            SpaceError::Write(WriteError::InvalidSwap(m)) => assert_eq!(m, format!("record was at {at}")),
+            e => panic!("{e:?}"),
+        };
+        let (mut st, sid, uri) = states_with(&[("com.example.post/a", None), ("com.example.post/b", None)]);
+        let mut go = |w: Vec<SpaceWrite>| go(&mut st, sid, &uri, w);
+        refused(go(vec![put("a", 1, Some(Some(cid(9))))]), "null");
+        go(vec![put("a", 1, Some(None))]).unwrap();
+        refused(go(vec![put("a", 2, Some(None))]), &cid(1).to_string());
+        go(vec![put("a", 2, Some(Some(cid(1))))]).unwrap();
+        refused(go(vec![put("b", 5, None), put("a", 3, Some(Some(cid(1))))]), &cid(2).to_string());
+        // sent again after its answer was lost: it holds that already
+        go(vec![put("a", 2, Some(Some(cid(1))))]).unwrap();
+        // within a batch, each is checked against the one before it
+        go(vec![put("a", 3, Some(Some(cid(2)))), put("a", 4, Some(Some(cid(3))))]).unwrap();
+        refused(go(vec![del("a", Some(Some(cid(3))))]), &cid(4).to_string());
+        let b = go(vec![del("a", Some(Some(cid(4))))]).unwrap();
+        assert_eq!(b.head.records, 0, "the refused batch's `b` never went in");
     }
 
     #[test]
@@ -1639,8 +1709,12 @@ mod tests {
         let e = w(&mut st, vec![create("c", 1)], 2).err().unwrap();
         assert!(matches!(e, SpaceError::Write(WriteError::Invalid(_))), "{e:?}");
         // a batch that nets out at the cap, an update, and a delete are fine
-        let del =
-            |r: &str| SpaceWrite::Delete { collection: "com.example.post".into(), rkey: r.into(), must_exist: true };
+        let del = |r: &str| SpaceWrite::Delete {
+            collection: "com.example.post".into(),
+            rkey: r.into(),
+            must_exist: true,
+            swap: None,
+        };
         assert!(w(&mut st, vec![del("a"), create("c", 1)], 2).unwrap());
         assert!(w(&mut st, vec![update("b", 2, true)], 1).unwrap(), "over a lowered cap, no growth");
         assert!(w(&mut st, vec![del("b")], 1).unwrap());
@@ -1657,13 +1731,17 @@ mod tests {
             SpaceWrite::Create { collection, rkey, cid, bytes, .. } => {
                 SpaceWrite::Create { collection, rkey, cid, bytes, blobs }
             }
-            SpaceWrite::Update { collection, rkey, cid, bytes, must_exist, put, .. } => {
-                SpaceWrite::Update { collection, rkey, cid, bytes, blobs, must_exist, put }
+            SpaceWrite::Update { collection, rkey, cid, bytes, must_exist, put, swap, .. } => {
+                SpaceWrite::Update { collection, rkey, cid, bytes, blobs, must_exist, put, swap }
             }
             d => d,
         };
-        let del =
-            |r: &str| SpaceWrite::Delete { collection: "com.example.post".into(), rkey: r.into(), must_exist: true };
+        let del = |r: &str| SpaceWrite::Delete {
+            collection: "com.example.post".into(),
+            rkey: r.into(),
+            must_exist: true,
+            swap: None,
+        };
         let (mut st, sid, uri) = states_with(&[("com.example.post/a", None), ("com.example.post/t", None)]);
         // `o` was written before and names blob 9, as read from `sR`
         let mut f = Fetched::default();
@@ -1893,7 +1971,12 @@ mod tests {
         go(&mut st, sid, &uri, vec![create("a", 1)]).unwrap();
         let invalid =
             |r: Result<Option<Vec<Mutation>>, SpaceError>| matches!(r, Err(SpaceError::Write(WriteError::Invalid(_))));
-        let del = SpaceWrite::Delete { collection: "com.example.post".into(), rkey: "a".into(), must_exist: true };
+        let del = SpaceWrite::Delete {
+            collection: "com.example.post".into(),
+            rkey: "a".into(),
+            must_exist: true,
+            swap: None,
+        };
         go(&mut st, sid, &uri, vec![del]).unwrap();
         assert!(invalid(import_begin(&mut st, did, sid, URI, false)), "a sweep never takes a head");
         // an empty repo's head goes, and what's held is headless and unswept

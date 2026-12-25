@@ -5585,6 +5585,8 @@ account's status changes. The worker reads the old rows, folds the ops into
 the LtHash, and emits one entry with the `sR`, `sO` and `sH` rows, the
 `sb`/`sc` ref changes, and the `sP` row. When the author is also the
 authority, the `sW`/`sQ` rows go in the same entry and no notify is sent.
+A `swapRecord` (vlpds's addition: the reference's space writes have none)
+is checked there against the old row or the pending write over it.
 The 200 goes out on the same path as a public commit: segment durable,
 applied, lease re-checked. Space and public writes to one repo share
 segments the same way (the bench measured 0.50 PUTs per write at 4

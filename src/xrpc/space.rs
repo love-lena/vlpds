@@ -16,7 +16,7 @@ use crate::space::lthash::LtHash;
 use crate::space::mac;
 use crate::space::outbox::{Outcome, Pending};
 use crate::space::repo::{
-    PutScopes, SameRev, SpaceAck, SpaceError, SpaceOp, SpaceOutcome, SpaceReq, SpaceWrite, MAX_WRITES,
+    PutScopes, SameRev, SpaceAck, SpaceError, SpaceOp, SpaceOutcome, SpaceReq, SpaceWrite, Swap, MAX_WRITES,
 };
 use crate::space::revocations;
 use crate::space::rows::{HeadRow, OpRow};
@@ -262,6 +262,17 @@ async fn create_record_inner(app: &Arc<App>, creds: &Credentials, body: RecordBo
     Ok(Json(with_status(json!({"uri": space.record_uri(&did, &path), "cid": p.cid.to_string()}), p.status)))
 }
 
+/// `swapRecord`, as com.atproto.repo.putRecord has it and the Spaces
+/// lexicons don't yet: absent, no check; null, only where there is no
+/// record; a CID, only over that one.
+fn swap_record(v: &JsonValue) -> XResult<Swap> {
+    let given = match v.get("swapRecord") {
+        None => None,
+        Some(_) => Some(opt_str(v, "swapRecord")?),
+    };
+    super::repo::parse_swap_record(&given)
+}
+
 async fn put_record(State(app): AppState, Auth(creds): Auth, body: RecordBody) -> XResult<Json<J>> {
     let r = put_record_inner(&app, &creds, body).await;
     write_result("putRecord", &r);
@@ -274,6 +285,7 @@ async fn put_record_inner(app: &Arc<App>, creds: &Credentials, body: RecordBody)
     let space = Space::parse(&req_str(&v, "space")?)?;
     let (repo, collection, rkey) = (req_str(&v, "repo")?, req_str(&v, "collection")?, req_str(&v, "rkey")?);
     let validate = opt_bool(&v, "validate")?;
+    let swap = swap_record(&v)?;
     let record = take(&mut v, "record")?;
     crate::ratelimit::check_space_write(creds.did(), crate::ratelimit::UPDATE_POINTS)?;
     let did = writer(creds, &repo)?;
@@ -301,17 +313,20 @@ async fn put_record_inner(app: &Arc<App>, creds: &Credentials, body: RecordBody)
         blobs: p.blobs,
         must_exist: false,
         put: Some(put).filter(|p| p.create.is_some() || p.update.is_some()),
+        swap,
     };
     submit_space(app, &did, &space, SpaceOp::Write { writes: vec![w] }).await?;
     Ok(Json(with_status(json!({"uri": space.record_uri(&did, &path), "cid": p.cid.to_string()}), p.status)))
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DeleteRecordIn {
     space: String,
     repo: String,
     collection: String,
     rkey: String,
+    swap_record: Option<String>,
 }
 
 async fn delete_record(State(app): AppState, Auth(creds): Auth, Json(inp): Json<DeleteRecordIn>) -> XResult<Json<J>> {
@@ -328,8 +343,9 @@ async fn delete_record_inner(app: &App, creds: &Credentials, inp: DeleteRecordIn
     refuse_published(&inp.collection)?;
     creds.need_space(&space.target(), SpaceAccess::Write("delete", &inp.collection))?;
     check_path(&inp.collection, Some(&inp.rkey))?;
+    let swap = super::repo::parse_swap_record(&inp.swap_record.map(Some))?;
     // idempotent, as com.atproto.repo.deleteRecord is
-    let w = SpaceWrite::Delete { collection: inp.collection, rkey: inp.rkey, must_exist: false };
+    let w = SpaceWrite::Delete { collection: inp.collection, rkey: inp.rkey, must_exist: false, swap };
     submit_space(app, &did, &space, SpaceOp::Write { writes: vec![w] }).await?;
     Ok(Json(json!({})))
 }
@@ -386,10 +402,12 @@ async fn apply_writes_inner(app: &Arc<App>, creds: &Credentials, body: RecordBod
         refuse_published(&collection)?;
         creds.need_space(&space.target(), SpaceAccess::Write(action, &collection))?;
         check_path(&collection, rkey.as_deref())?;
+        // a create says already that nothing is there
+        let swap = if action == "create" { None } else { swap_record(w)? };
         if action == "delete" {
             let rkey = rkey.ok_or_else(|| XrpcError::bad("InvalidRequest", "delete requires rkey"))?;
             statuses.push(None);
-            ops.push(SpaceWrite::Delete { collection, rkey, must_exist: true });
+            ops.push(SpaceWrite::Delete { collection, rkey, must_exist: true, swap });
             continue;
         }
         let rkey = match (action, rkey) {
@@ -417,6 +435,7 @@ async fn apply_writes_inner(app: &Arc<App>, creds: &Credentials, body: RecordBod
                 blobs: p.blobs,
                 must_exist: true,
                 put: None,
+                swap,
             },
         });
     }
