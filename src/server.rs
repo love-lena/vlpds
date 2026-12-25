@@ -142,6 +142,12 @@ pub struct Config {
     /// Origins whose OAuth clients are read from the operator's own address
     /// for them (`--oauth-client-origin`).
     pub client_origins: std::sync::Arc<crate::oauth::client::Origins>,
+    /// What clients under one domain may ask for (`--oauth-client-types`).
+    pub client_types: Option<crate::oauth::client::ClientTypes>,
+    /// The one way people sign in here, a provider's id
+    /// (`--sign-in-only-provider`): they go straight to it. None: the
+    /// sign-in page.
+    pub only_provider: Option<String>,
     /// None: accounts never earn codes.
     pub invite_interval: Option<Duration>,
     /// 0: from account creation.
@@ -373,6 +379,8 @@ impl Default for Config {
             sign_in_tickets: false,
             registered_clients: Default::default(),
             client_origins: Default::default(),
+            client_types: None,
+            only_provider: None,
             invite_interval: None,
             invite_epoch_ms: 0,
             mod_service_did: None,

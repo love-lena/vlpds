@@ -567,7 +567,7 @@ async fn validate_authorization_request(
             .map(String::from)
             .ok_or_else(|| OAuthError::invalid_request("redirect_uri is required"))?,
     };
-    let scope = requested_scope(client, &g("scope").unwrap_or_default(), app.config.spaces)?;
+    let scope = requested_scope(app, client, &g("scope").unwrap_or_default())?;
     let (code_challenge, method) = pkce_challenge(p)?;
     let response_mode = g("response_mode");
     match response_mode.as_deref() {
@@ -632,8 +632,10 @@ async fn validate_authorization_request(
 }
 
 /// Declared by the client, deduplicated, with `atproto`. `space:` scopes
-/// only with `--spaces`.
-fn requested_scope(client: &Client, requested: &str, spaces: bool) -> Result<String, OAuthError> {
+/// only with `--spaces`, and other owners' record types never for a client
+/// `--oauth-client-types` speaks of.
+fn requested_scope(app: &App, client: &Client, requested: &str) -> Result<String, OAuthError> {
+    let spaces = app.config.spaces;
     let mut scopes: Vec<&str> = Vec::new();
     for s in requested.split(' ').filter(|s| !s.is_empty()) {
         if !client.scopes.iter().any(|c| c == s) {
@@ -641,6 +643,9 @@ fn requested_scope(client: &Client, requested: &str, spaces: bool) -> Result<Str
         }
     }
     for s in requested.split(' ').filter(|s| !s.is_empty()) {
+        if app.config.client_types.as_ref().is_some_and(|t| !t.allows(&client.id, s)) {
+            return Err(OAuthError::invalid_scope(&format!("This client may not ask for \"{s}\"")));
+        }
         if s == "openid" {
             return Err(OAuthError::invalid_scope("OpenID Connect is not compatible with atproto"));
         }
@@ -988,6 +993,11 @@ async fn consent_required(app: &App, flow: &Flow, did: &str) -> Result<bool, OAu
     if flow.req.params.prompt.as_deref() == Some("consent") || !flow.client.is_confidential() {
         return Ok(true);
     }
+    // one of the operator's own hosts asking who this is, and nothing of theirs
+    if flow.req.params.scope == "atproto" && app.config.client_types.as_ref().is_some_and(|t| t.covers(&flow.client.id))
+    {
+        return Ok(false);
+    }
     let Some(a) = store::get_authorization(app, did, &flow.client.id).await? else {
         return Ok(true);
     };
@@ -1220,13 +1230,37 @@ async fn authorize(State(app): AppState, headers: HeaderMap, Query(q): Query<Has
         _ => {
             if let Some((did, _)) = hinted {
                 consent_step(&app, flow, &did).await
+            } else if app.config.only_provider.is_some() && accounts.len() == 1 && hint.is_empty() {
+                // nobody else signs in on this browser: nothing to choose
+                consent_step(&app, flow, &accounts[0].0).await
             } else if !hint.is_empty() || accounts.is_empty() {
-                login_page(&app, &flow, &hint, None, StatusCode::OK)
+                match only_provider(&app) {
+                    Some(p) => {
+                        let at = format!(
+                            "/oauth/federated/start?provider={}&request_uri={}",
+                            ou::encode_uri_component(&p),
+                            ou::encode_uri_component(&flow.uri)
+                        );
+                        let mut r = redirect_to(&at);
+                        if flow.new_cookie {
+                            r.headers_mut().insert(header::SET_COOKIE, device_cookie(&app, &flow.device));
+                        }
+                        r
+                    }
+                    None => login_page(&app, &flow, &hint, None, StatusCode::OK),
+                }
             } else {
                 chooser_page(&app, &flow, &accounts)
             }
         }
     }
+}
+
+/// The provider people go straight to (`--sign-in-only-provider`), while it
+/// is one this server has: a name nobody set up falls back to the page.
+fn only_provider(app: &App) -> Option<String> {
+    let id = app.config.only_provider.as_deref()?;
+    super::federated::offered(app).into_iter().find(|p| p.id == id).map(|p| p.id)
 }
 
 fn chooser_page(app: &App, flow: &Flow, accounts: &[(String, String)]) -> Response {
@@ -2201,7 +2235,7 @@ async fn exchange_grant(
     } else {
         client.scopes.join(" ")
     };
-    let scope = requested_scope(client, param("scope").unwrap_or(&all), app.config.spaces)?;
+    let scope = requested_scope(app, client, param("scope").unwrap_or(&all))?;
     // who the token is for: a ticket names the account itself; a provider's
     // token names an identity, which finds or makes one
     let (did, epoch, signed_in) = if by_ticket {

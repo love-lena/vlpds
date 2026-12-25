@@ -230,6 +230,29 @@ The public origin is `https://<host>` with nothing after the host, and the priva
 the same id wins. You vouch for every document the host serves under that origin, so name only a host
 you run, and note that whoever can publish an app there can describe a client.
 
+### Servers and app hosts in one private network
+
+Where several servers and the hosts of their apps share a private network, naming each host does not
+scale, and an account's server is often not the one its apps run beside. Two flags cover it:
+
+```
+--private-suffix net.example.com
+--oauth-client-types net.example.com=com.example.net
+```
+
+`--private-suffix` (`VLPDS_PRIVATE_SUFFIXES`) lets every name under a domain resolve to a private
+address: other servers' DID documents and services, handles and OAuth clients' documents are then
+fetched as they would be in public, over https with a valid certificate. IP literals, loopback,
+link-local and other special addresses stay refused, and so does a private address behind any other name.
+Whoever can add a name under the domain can point this server into the network, so name a domain you control.
+
+`--oauth-client-types` (`VLPDS_OAUTH_CLIENT_TYPES`) limits what the clients of such a domain may ask
+for, where its hosts have different owners. With the line above a client at `k7f2m.net.example.com` may
+ask for `atproto`, `blob:` scopes and `repo:` scopes under `com.example.net.k7f2m.`. Anything else is
+`invalid_scope` when it is asked for, before anyone sees a page. Clients outside the domain are not affected.
+A confidential client of the domain that asks for `atproto` alone (who someone is, and nothing of theirs)
+is answered without a consent page, unless it asks for one (`prompt=consent`).
+
 ## Second factors
 
 ```diagram
