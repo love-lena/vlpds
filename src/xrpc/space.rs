@@ -1340,12 +1340,15 @@ async fn authorize(app: &App, inp: AuthorizeIn) -> XResult<Json<J>> {
     super::space_policy::assert_space_host(app, &space).await?;
     let (key, status) = super::proxy::account_key_status(app, &space.authority).await?;
     authority_suspended(status.as_deref())?;
-    let row = super::space_policy::space_row(app, &space).await?;
-    if !row.live() {
+    let row = super::space_policy::space_row_opt(app, &space).await?;
+    if row.as_ref().is_some_and(|r| !r.live()) {
         // the durable signal that a space is gone, for a syncer that missed
         // its deletion notice, whatever the request's authorization
         return Err(XrpcError::bad("SpaceDeleted", "Space has been deleted"));
     }
+    // Whether there is such a space is said only once everything the request
+    // carries has been checked: a made-up token refused only for a space
+    // that is there would tell a guessed name that exists.
     let repo = match &inp.delegation_token {
         Some(t) => {
             let d = verify_delegation(app, t).await?;
@@ -1378,6 +1381,7 @@ async fn authorize(app: &App, inp: AuthorizeIn) -> XResult<Json<J>> {
             Err(e) => return Err(e),
         }
     }
+    let row = row.ok_or_else(super::space_policy::space_not_found)?;
     // Reference `authorizeCredential`: the account first, and one the policy
     // refuses is answered as though the space didn't exist, so a refusal
     // discloses nothing about it. The app perimeter only after that. A

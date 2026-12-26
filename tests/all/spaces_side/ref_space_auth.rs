@@ -562,6 +562,46 @@ async fn delegation_tokens_are_refused_for_a_space_other_than_their_subject() {
     net.mint_credential(&other, &token, None).await.0.err(400, "InvalidDelegationToken");
 }
 
+/// A request whose token or attestation is refused is told so whether or
+/// not the space is there, so nobody can try names to see which exist.
+/// One with nothing wrong with it is still told there's no such space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_exchange_does_not_say_whether_the_space_exists() {
+    let net = Net::new(2).await;
+    let (alice, carol) = (net.actor("alice", 0).await, net.actor("carol", 2).await);
+    let space = net.create_space(&alice, SpaceOpts { skey: Some("there"), ..Default::default() }).await;
+    let missing = space.replace("there", "never");
+    assert_ne!(space, missing);
+    let same = |a: Resp, b: Resp, error: &str| {
+        a.err(400, error);
+        b.err(400, error);
+        assert_eq!(a.text(), b.text());
+    };
+    let mint = |space: &str, token: &str, attestation: Option<&'static str>| {
+        let (space, token) = (space.to_string(), token.to_string());
+        let net = &net;
+        async move { net.mint_credential(&space, &token, attestation).await.0 }
+    };
+
+    same(mint(&space, "bogus", None).await, mint(&missing, "bogus", None).await, "InvalidDelegationToken");
+    // a good token, for another space
+    let other = space.replace("there", "other");
+    let (a, b) = (delegation_token(&carol, &other).await, delegation_token(&carol, &other).await);
+    same(mint(&space, &a, None).await, mint(&missing, &b, None).await, "InvalidDelegationToken");
+    // a made-up attestation, with a good token and with none
+    let (a, b) = (delegation_token(&carol, &space).await, delegation_token(&carol, &missing).await);
+    same(mint(&space, &a, Some("bogus")).await, mint(&missing, &b, Some("bogus")).await, "InvalidClientAttestation");
+    same(
+        net.public_credential(&space, Some("bogus")).await.0,
+        net.public_credential(&missing, Some("bogus")).await.0,
+        "InvalidClientAttestation",
+    );
+    // nothing wrong with it, but carol isn't a member
+    let (a, b) = (delegation_token(&carol, &space).await, delegation_token(&carol, &missing).await);
+    same(mint(&space, &a, None).await, mint(&missing, &b, None).await, "SpaceNotFound");
+    same(net.public_credential(&space, None).await.0, net.public_credential(&missing, None).await.0, "SpaceNotFound");
+}
+
 /// Divergence: the 300 s cap on single-use tokens. getDelegationToken's
 /// own tokens live within it, and a longer one is refused at the exchange
 /// (the reference accepts any lifetime).
