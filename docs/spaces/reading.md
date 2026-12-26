@@ -62,6 +62,9 @@ failover.
 
 The authority checks the user, then the app. A user the policy refuses gets `SpaceNotFound`, so a
 refusal says nothing about the space, and `AppNotAuthorized` only comes after the user passes.
+A delegation token or client attestation that doesn't verify is refused as such whether or not the
+space exists, so it doesn't tell which names are taken. A deleted space answers `SpaceDeleted` to
+any request, as in the reference.
 
 | Policy | Users | Apps | No delegation token |
 |---|---|---|---|
