@@ -899,6 +899,8 @@ Divergences, also in DESIGN.md's Spaces section:
   and forwards it, once the writer's PDS serves a commit with that hash at that rev (at most 3 per writer and space in
   10 min). The same repoRev with the same hash is a no-op, as in the reference, which ignores every repoRev at or below the
   last.
+- **`swapRecord` on space writes.** `putRecord`, `deleteRecord` and `applyWrites` updates and deletes take it, as the public
+  repo's do (`spaces_swap.rs`). The reference ignores the field.
 - **300 s single-use token cap.** Delegation tokens and client attestations live at most 300 s. The reference takes any lifetime.
 - **sync.getBlob needs a public reference, with `--spaces` on.** That's the reference's rule. With the flag off vlpds keeps
   serving an uploaded blob before anything references it, except one that only space records name.

@@ -85,6 +85,14 @@ edges:
   takedown or a deactivation.
 - Ops in one `applyWrites` share a rev and land as one batch (200 ops at most). A write that would
   grow a space repo past `--space-repo-max-records` (100k) gets `InvalidRequest`.
+- `putRecord`, `deleteRecord` and the updates and deletes of `applyWrites` take `swapRecord`, as
+  `com.atproto.repo.putRecord` does: the CID the record must hold for the write to go in, or null
+  for no record there (`putRecord` and `applyWrites`). The worker checks it in write order, pending
+  writes included, so of two programs saving from the same version one gets in and the other gets
+  `InvalidSwap`, and a refused op refuses its batch. Putting the record that's there already, or a
+  `deleteRecord` of one that's gone, succeeds whatever was expected, so either can be sent again
+  when its answer is lost. The space lexicons don't have the field yet, and a server without it
+  ignores it.
 - The 200 goes out once the segment is in the bucket, applied, and the lease re-checked. That's the
   same path as a public commit ([The path of a commit](../the-path-of-a-commit.md)).
 - `clearRecords` is one entry too. It claims the repo (writes to it wait, as during an import),

@@ -144,6 +144,7 @@ writers out. Where this alpha was loose and vlpds follows the reference:
 | Oplog | keeps every op | keeps 7 days. A `since` past that gets the window's start, and the syncer falls back to `getRepo` |
 | Revocations | stored for any audience the host has, unbounded, one row each | stored only when the audience account holds a repo in the space or its authority is here (else 200, dropped), capped per authority, space and account, and one past a cap blocks the space's credentials ([Revocation](reading.md#revocation)) |
 | Space repo size | no cap | 100k records (`--space-repo-max-records`) |
+| `swapRecord` on space writes | none: the last write wins | checked, as `com.atproto.repo.putRecord`'s is, and refused with `InvalidSwap` ([Writing and sync](writing-and-sync.md)). A write without it is the reference's |
 | Space record size | 1 MiB | 1,000,000 bytes on a write, as for public records; an import takes up to STAR's 1 MiB |
 | importRepo | no notify; indexes only the records that differ from what it holds | the authority is told of the imported repo's new rev, as after any write; the whole archive is restaged, with the same records, commit and blobs served |
 | Backlinks | a like of a space URI is recorded as a backlink | public URIs only |
