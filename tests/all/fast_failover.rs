@@ -6,7 +6,9 @@
 //!   TTL + skew; one that still accepts connections (frozen, or a halted
 //!   in-process node whose listener lives on) keeps the TTL rule;
 //! - a joiner whose peers all confirm they follow its log (`hello`) joins at
-//!   once and gets its share right away.
+//!   once and gets its share right away;
+//! - a dead peer that held no shard is fenced too, so the merged firehose
+//!   doesn't wait for it.
 
 use crate::common::*;
 use std::sync::Arc;
@@ -83,6 +85,41 @@ async fn accepting_peer_keeps_the_ttl_rule() {
     wait_until("a takes b's shards within TTL + skew", bound, || owned(&a) == SHARDS as usize).await;
     assert!(t.elapsed() >= ttl, "taken over after {:?}", t.elapsed());
     eprintln!("frozen peer taken over after {:?} (TTL {ttl:?})", t.elapsed());
+}
+
+/// More nodes than shards: the one that holds none dies. No takeover fences
+/// its log, yet the survivor's stream must move on past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_goes_on_after_a_peer_with_no_shards_dies() {
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let (ttl, renew) = (Duration::from_secs(3), Duration::from_millis(200));
+    let one = |id: &'static str| {
+        cluster_node(id, store.clone(), 1, move |c| {
+            let l = lease(c);
+            (l.ttl, l.renew_every, l.skew) = (ttl, renew, ttl / 5);
+        })
+    };
+    let a = one("a").await;
+    wait_until("a holds the shard", Duration::from_secs(10), || owned(&a) == 1).await;
+    let b = one("b").await;
+    let logs =
+        |s: &TestServer| s.app.cluster.clone().unwrap().peers().iter().map(|l| l.log_id.clone()).collect::<Vec<_>>();
+    wait_until("a sees b", Duration::from_secs(10), || logs(&a).len() == 1).await;
+    let blog = logs(&a).remove(0);
+    let x = a.create_account("noshard").await;
+    let mut sub = a.subscribe_from_now().await;
+    assert_eq!(owned(&b), 0);
+    b.app.node.halt();
+    let bound = ttl + ttl / 5 + renew * 3 + Duration::from_secs(5);
+    wait_until("a fences b's log", bound, || a.app.cluster.as_ref().unwrap().fenced_logs().contains_key(&blog)).await;
+    a.create_record(&x, "org.example.note", serde_json::json!({"$type": "org.example.note", "n": 1})).await;
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < end, "the stream stands still");
+        if sub.next(Duration::from_millis(200)).await.is_some_and(|f| f.kind() == "#commit") {
+            break;
+        }
+    }
 }
 
 type Hook = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);

@@ -110,7 +110,7 @@ edges:
   Every node applies the same rule to the same durable events, so every node ends up with the same
   total order.
 - When a node dies, its followers keep reading its log from the bucket up to the fence written by
-  the node taking over its shards. Then they drop it as a source. Until that fence exists, the dead
+  the node taking over its shards (any live node, if it held none). Then they drop it as a source. Until that fence exists, the dead
   log's watermark holds every merge back, and that's usually what `VlpdsFirehoseStalled` means.
 - While one log holds the minimum back, the others queue. The queues share a budget
   (`--firehose-merge-queue-mb`, 256 MiB). Past it, the merger stops queueing each waiting log whose
