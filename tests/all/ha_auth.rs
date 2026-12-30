@@ -491,3 +491,44 @@ async fn user_service_auth_uploads_route_to_the_owner() {
         assert_eq!(g.body.as_ref() as &[u8], bytes.as_slice());
     }
 }
+
+/// More nodes than shards: the one that owns none still makes accounts, by
+/// password, for an operator and for a sign-in provider's token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_with_no_shard_makes_accounts() {
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let one = |id: &'static str| {
+        cluster_node(id, store.clone(), 1, |c| {
+            c.public_url = PUBLIC.into();
+            c.token_exchange_providers = vec!["example".into()];
+        })
+    };
+    let a = one("a").await;
+    wait_until("a holds the shard", Duration::from_secs(10), || owned(&a) == 1).await;
+    let b = one("b").await;
+    wait_until("the nodes know each other", Duration::from_secs(10), || {
+        cluster(&a).peers().len() == 1 && cluster(&b).owner_of(b.app.partitions.shard_of("x")).is_some()
+    })
+    .await;
+
+    let x = b.create_account("idle").await;
+    b.create_record(&x, "org.example.note", json!({"$type": "org.example.note"})).await;
+    let made = json!({"handle": format!("{}.{HANDLE_DOMAIN}", unique_name("oper")), "email": "oper@example.com"});
+    b.xrpc.post("vlpds.admin.createAccount", &made, &Auth::Admin).await.ok();
+
+    let idp = crate::federated::Idp::start().await;
+    let srv = |s: &TestServer| crate::oauth::Srv { app: s.app.clone(), base: s.url.clone(), http: Default::default() };
+    crate::federated::add_provider(&srv(&a), &idp, "example", json!({"signup": "open", "trustEmail": true})).await;
+    let (client, token) =
+        (format!("{PUBLIC}/oauth/machine-client-metadata.json"), idp.access_token("vlpds-test-client"));
+    let pairs = [
+        ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
+        ("client_id", client.as_str()),
+        ("subject_token", token.as_str()),
+        ("subject_token_type", "urn:ietf:params:oauth:token-type:access_token"),
+        ("subject_issuer", "example"),
+    ];
+    let (st, j) = as_post(&b, &DpopKey::new(), "/oauth/token", &pairs, None).await;
+    assert_eq!((st, &j["account_created"]), (200, &json!(true)), "{j}");
+    assert_eq!(owned(&b), 0);
+}

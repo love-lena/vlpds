@@ -9,7 +9,8 @@
 //! whatever query or token a client adds. Otherwise: the query (GET only),
 //! then the token's `sub`, then the JSON body. Bodies are only buffered for
 //! JSON requests (bounded), so blob uploads stream straight through. OAuth
-//! routes by `xrpc::oauth::route_key`.
+//! routes by `xrpc::oauth::route_key`. A request that may create an account
+//! and names none is served here, unless this node owns no shard to put it in.
 //!
 //! A forwarded request carries `x-vlpds-forwarded: <internal token>` and is
 //! served by the receiver whatever its routing table says (no loops). It is
@@ -664,7 +665,15 @@ pub async fn route(
         return with_retries(router, client, Some(k), req, token, next).await;
     }
     let Some(owner) = key.as_deref().and_then(|k| router.remote_owner(k)) else {
-        return next.run(req).await;
+        // An account's DID is minted into a shard of the node that makes it,
+        // so one with no shard (more nodes than shards) passes this on to
+        // whoever owns the shard of a DID nobody has.
+        let elsewhere =
+            key.is_none() && may_create_account(&req) && app.is_some_and(|a| a.partitions.owned().is_empty());
+        return match elsewhere.then(|| router.remote_owner(&vlatproto::crypto::random_plc_did())).flatten() {
+            Some(owner) => forward_counted(client, &owner, req, token, TTFB_SLOW).await,
+            None => next.run(req).await,
+        };
     };
     let ttfb = ttfb_for(&req);
     forward_counted(client, &owner, req, token, ttfb).await
@@ -771,6 +780,20 @@ async fn with_retries(
         tokio::time::sleep((pause * 2u32.pow(attempt.min(6))).min(Duration::from_secs(1))).await;
         attempt += 1;
     }
+}
+
+/// The requests that can end in a new account while they name none.
+fn may_create_account(req: &Request) -> bool {
+    let path = req.uri().path();
+    matches!(
+        path,
+        "/xrpc/com.atproto.server.createAccount"
+            | "/xrpc/vlpds.admin.createAccount"
+            // a sign-in provider's token
+            | "/oauth/token"
+            | "/oauth/authorize/sign-up"
+            | "/oauth/federated/signup"
+    ) || path.starts_with("/oauth/federated/callback/")
 }
 
 fn ttfb_for(req: &Request) -> Duration {
