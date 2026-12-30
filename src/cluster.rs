@@ -2391,11 +2391,13 @@ impl Cluster {
         if let Err(e) = self.reshard_step(host, &live_ids).await {
             tracing::warn!("reshard step failed (retried next step): {e:#}");
         }
-        // dead nodes whose shards have all moved can be forgotten
+        // Dead nodes whose shards have all moved can be forgotten. One that
+        // held none (more nodes than shards, or it died before it got its
+        // share) is taken over by nobody: its log is fenced here, or every
+        // merged firehose waits at its last watermark for good.
         for d in &dead {
-            if !assigns.values().any(|(a, _)| a.owner.as_deref() == Some(&d.node_id))
-                && self.fenced.read().contains_key(&d.log_id)
-            {
+            if !assigns.values().any(|(a, _)| a.owner.as_deref() == Some(&d.node_id)) {
+                self.fence_as(&d.log_id, Some("peer")).await?;
                 self.forget_dead(d).await?;
             }
         }
