@@ -43,6 +43,14 @@ async fn handoff_of_64_busy_shards_prewarms() {
     let cap = a.app.partitions.owned()[0].recent.cap();
     let ok0 = SHARD_PREWARMS.with_label_values(&["ok"]).get();
     let b = cluster_node("pw-b", store.clone(), SHARDS, |_| {}).await;
+    // b greets a in the background once it is up. Until then a's peer client
+    // refuses b's origin, which the cluster names no node for; a real handoff
+    // only goes to a peer a's step already read.
+    eventually(Duration::from_secs(10), || async {
+        cluster(&a).peers().iter().any(|l| l.node_id == "pw-b").then_some(())
+    })
+    .await
+    .expect("a knows b");
     let req = prewarm_request(shards);
     assert_eq!(req.len(), SHARDS as usize);
     let carried: usize = req.iter().flat_map(|s| &s.recent).map(|d| d.len() + 3).sum();

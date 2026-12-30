@@ -120,7 +120,9 @@ async fn bounce(s: &TestServer, p: &vlpds::partition::Partition) {
 /// reopen; it must be dropped (and the repo reloaded), not cached.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn load_straddling_shard_bounce_is_dropped() {
-    let s = TestServer::spawn().await;
+    // The worker runs one load per repo at a time. The reopened shard would
+    // preload this one, and the load injected below would be a second.
+    let s = TestServer::spawn_with(|c| c.preload_recent = 0).await;
     let a = s.create_account("bounce").await;
     s.post(&a, "one").await;
     let old = s.app.partition(&a.did).unwrap_or_else(|e| panic!("{}", e.message));
