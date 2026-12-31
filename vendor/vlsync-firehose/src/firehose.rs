@@ -1133,7 +1133,7 @@ impl Firehose {
                 continue; // the floor moved while it waited
             }
             if let Some(t) = tail.as_ref().filter(|t| *last >= t.floor()) {
-                match t.read(*last, floor_key, BACKFILL_CHANNEL * 4096).await {
+                match out.answering(t.read(*last, floor_key, BACKFILL_CHANNEL * 4096)).await? {
                     Ok(evs) => {
                         let Some(&(top, _)) = evs.last() else {
                             // nothing between the cursor and the ring
@@ -1191,7 +1191,7 @@ impl Firehose {
                 None => {
                     // older than what log retention deleted: OutdatedCursor, then the
                     // oldest events left (retention.rs raises this before deleting)
-                    match crate::log::retained_floor(&reader.store).await {
+                    match out.answering(crate::log::retained_floor(&reader.store)).await? {
                         Ok(pruned) if *last < pruned => {
                             out.send(&info_frame("OutdatedCursor", OUTDATED_CURSOR)).await?;
                             *last = pruned;
@@ -1202,7 +1202,7 @@ impl Firehose {
                     }
                     (*last, *last)
                 }
-                Some(r) => match r.locate(*last).await {
+                Some(r) => match out.answering(r.locate(*last)).await? {
                     Ok((key, seq)) if seq > *last => {
                         out.send(&info_frame("OutdatedCursor", OUTDATED_CURSOR)).await?;
                         *last = seq;
@@ -1238,7 +1238,7 @@ impl Firehose {
             let mut chunk = Vec::with_capacity(1024);
             let mut buf = Vec::new();
             let mut frame = Vec::new();
-            while rx.recv_many(&mut chunk, 1024).await > 0 {
+            while out.answering(rx.recv_many(&mut chunk, 1024)).await? > 0 {
                 buf.clear();
                 let mut n = 0;
                 let filter = self.filter.get().filter(|f| f.generation().is_some());
@@ -1982,6 +1982,17 @@ impl<W: AsyncWrite + Unpin> Out<W> {
         Ok(())
     }
 
+    /// Waits for `f`, answering the client meanwhile and noticing it leave.
+    async fn answering<F: std::future::Future>(&mut self, f: F) -> Result<F::Output, &'static str> {
+        tokio::pin!(f);
+        loop {
+            tokio::select! {
+                v = &mut f => return Ok(v),
+                c = self.ctl.recv() => self.control(c).await?,
+            }
+        }
+    }
+
     async fn send(&mut self, payload: &[u8]) -> Result<(), &'static str> {
         let mut m = Vec::with_capacity(payload.len() + 10);
         push_message(&mut m, OP_BINARY, payload);
@@ -2571,6 +2582,55 @@ mod tests {
         let all: Vec<Bytes> = frames.iter().chain(later.iter()).cloned().collect();
         let (_s, mut r, _c) = subscribe(base);
         assert_eq!(read_messages(&mut r, all.len()).await, all);
+    }
+
+    /// A backfill that finds no event (a long run of segments that hold none,
+    /// or a slow bucket) still answers its client's pings, and ends when the
+    /// client leaves instead of keeping its slot until the walk is over.
+    #[tokio::test]
+    async fn quiet_backfill_answers_and_notices_its_client() {
+        let mut store = vlsync_store::store::Store::memory(None);
+        let fh = Firehose::new(Options { ring_bytes: 1, max_backfills: 1, ..Options::default() });
+        let (_, wa) = fh.add_remote("A");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut sub = fh.subscribe();
+        let mut last = i64::MIN;
+        fh.spawn_merger(rx);
+        let base = fh.position();
+        for k in 0..3 {
+            let seq = base + k * 256 + 1;
+            tx.send(put_seg(&store, "A", k as u64, seq, 100).await).unwrap();
+            wa.store(seq, Ordering::Release);
+            next_batches(&fh, &mut sub, &mut last).await;
+        }
+        // from here a read of the bucket takes longer than the test
+        let slow = object_store::throttle::ThrottleConfig {
+            wait_get_per_call: Duration::from_secs(3600),
+            ..Default::default()
+        };
+        store.raw = Arc::new(object_store::throttle::ThrottledStore::new(store.raw.clone(), slow));
+        *fh.store.write() = Some(store);
+        let (w, mut r) = tokio::io::duplex(1 << 16);
+        let (ctl_tx, ctl) = mpsc::channel(8);
+        let mut out = Out { w, ctl, idle: Duration::from_secs(5), conn: None };
+        let fh2 = fh.clone();
+        let streaming = AbortOnDrop(tokio::spawn(async move { fh2.stream(&mut out, Some(base), None).await }));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while fh.backfill_slots.available_permits() > 0 {
+            assert!(std::time::Instant::now() < deadline, "the backfill never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // well into the walk, not on its way there
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for _ in 0..2 {
+            ctl_tx.send(Ctl::Ping(b"there?".to_vec())).await.unwrap();
+            assert_eq!(read_messages(&mut r, 1).await, vec![Bytes::from_static(b"there?")]);
+        }
+        drop(ctl_tx);
+        let mut streaming = streaming;
+        let end = tokio::time::timeout(Duration::from_secs(5), &mut streaming.0).await;
+        assert_eq!(end.expect("still walking for a client that left").unwrap(), Err("client_gone"));
+        assert_eq!(fh.backfill_slots.available_permits(), 1);
     }
 
     /// Ring replay fan-out with and without a filter (ignored; --ignored
