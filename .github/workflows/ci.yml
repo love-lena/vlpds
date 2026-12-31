@@ -58,7 +58,7 @@ jobs:
           shared-key: test
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --locked --bins
-      - run: cargo test --locked --lib
+      - run: cargo test --locked --lib -p vlpds -p vlsync-firehose
       # Every test boots an in-process server on the in-memory store, so the
       # suite needs no MinIO or docker.
       - run: cargo test --locked --test all --test argon2_shed --test fresh_metrics
