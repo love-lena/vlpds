@@ -21,7 +21,7 @@ Copies:
   `ds_prometheus`. The bench stack provisions this same file: provisioning
   leaves the literal ${DS_PROMETHEUS}, no datasource has that uid, and
   Grafana selects the first Prometheus by name instead (the bench has one).
-- deploy/ansible/roles/monitoring/files/dashboards/ in the monorepo this
+- deploy/hosts/roles/monitoring_stack/dashboards/json/ in the monorepo this
   was developed in, when that directory exists: a deployment's Grafana, the
   Prometheus variable pre-set to its uid (PROD_PROM_UID below), no
   `__inputs`. That Grafana has no Pyroscope, so this copy leaves out the
@@ -44,7 +44,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BENCH_DIR = os.path.join(HERE, "dashboards")
-PROD_DIR = os.path.normpath(os.path.join(HERE, "../../../../../deploy/ansible/roles/monitoring/files/dashboards"))
+PROD_DIR = os.path.normpath(os.path.join(HERE, "../../../../../deploy/hosts/roles/monitoring_stack/dashboards/json"))
 # The Prometheus datasource uid of that deployment's Grafana.
 PROD_PROM_UID = "yeet-query"
 
