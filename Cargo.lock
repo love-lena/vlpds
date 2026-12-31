@@ -5141,7 +5141,6 @@ dependencies = [
 [[package]]
 name = "vlsync-firehose"
 version = "0.1.0"
-source = "git+https://github.com/jazware/vlsync?rev=a5a1cf8c35e3ecc63ae80cf110c8d9b2a049f45d#a5a1cf8c35e3ecc63ae80cf110c8d9b2a049f45d"
 dependencies = [
  "anyhow",
  "axum",
@@ -5154,6 +5153,7 @@ dependencies = [
  "prometheus",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",

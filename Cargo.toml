@@ -16,6 +16,7 @@ autotests = false
 # bench/results holds standalone harnesses. deps/ is where the monorepo's
 # Docker build context (build/context.sh) carries vlsync and vlatproto.
 [workspace]
+members = ["vendor/vlsync-firehose"]
 exclude = ["bench", "checker-rs", "passkey-differential", "deps"]
 
 [features]
@@ -175,6 +176,11 @@ tokio = { version = "1", features = ["tracing"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
+
+# vlsync's firehose at the rev above with one fix that upstream doesn't have
+# (vendor/README.md). When vlsync's rev moves, take its crate again.
+[patch."https://github.com/jazware/vlsync"]
+vlsync-firehose = { path = "vendor/vlsync-firehose" }
 
 [profile.release]
 opt-level = 3
